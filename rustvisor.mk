@@ -1,0 +1,67 @@
+# Build a FreeRTOS Guest for rustvisor. A Guest's Makefile sets
+#
+#   FREERTOS_R52        this repository (absolute, or relative to the Guest)
+#   GUEST               the output name: build/$(GUEST).elf
+#   GUEST_SRCS          the Guest's own C sources
+#
+# and includes this file. The Guest's directory holds FreeRTOSConfig.h and
+# memory.ld (its NVM and RAM windows); everything else comes from here: the
+# kernel (the kernel/ submodule), the Cortex-R52 port, start.S, the
+# dispatch and tick, and the linker script.
+
+ifndef FREERTOS_R52
+$(error set FREERTOS_R52 to the freertos-r52 checkout)
+endif
+ifndef GUEST
+$(error set GUEST to the Guest's name)
+endif
+
+RVF      := $(FREERTOS_R52)
+# make's built-in CC is the host compiler; take the Arm one unless the
+# Guest or the command line names another.
+ifeq ($(origin CC),default)
+CC       := arm-none-eabi-gcc
+endif
+BUILD    ?= build
+
+# Cortex-R52, A32 for the port's assembly, T32 for C. The SR6P6 R52 FPU is
+# single precision with sixteen D registers.
+ARCH     := -mcpu=cortex-r52 -mfpu=fpv5-sp-d16 -mfloat-abi=hard
+CFLAGS   += $(ARCH) -mthumb -O2 -g -ffreestanding -ffunction-sections \
+            -fdata-sections -Wall -Wextra
+CPPFLAGS += -I. -I$(RVF)/kernel/include -I$(RVF)/portable/GCC/ARM_CR52 \
+            -I$(RVF)/rustvisor
+ASFLAGS  += $(ARCH) -marm -g
+LDFLAGS  += $(ARCH) -nostartfiles -L. -L$(RVF)/rustvisor -T sections.ld \
+            -Wl,--gc-sections -Wl,--build-id=none
+LDLIBS   += -lc -lgcc
+
+KERNEL_SRCS := $(addprefix $(RVF)/kernel/, tasks.c list.c queue.c timers.c \
+               event_groups.c stream_buffer.c portable/MemMang/heap_4.c)
+PORT_SRCS   := $(RVF)/portable/GCC/ARM_CR52/port.c $(RVF)/rustvisor/rustvisor.c
+PORT_ASM    := $(RVF)/portable/GCC/ARM_CR52/portASM.S $(RVF)/rustvisor/start.S
+
+ALL_C    := $(GUEST_SRCS) $(KERNEL_SRCS) $(PORT_SRCS)
+OBJS     := $(patsubst %.c,$(BUILD)/obj/%.o,$(notdir $(ALL_C))) \
+            $(patsubst %.S,$(BUILD)/obj/%.o,$(notdir $(PORT_ASM)))
+
+vpath %.c $(sort $(dir $(ALL_C)))
+vpath %.S $(sort $(dir $(PORT_ASM)))
+
+$(BUILD)/$(GUEST).elf: $(OBJS) memory.ld $(RVF)/rustvisor/sections.ld
+	$(CC) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
+
+$(BUILD)/obj/%.o: %.c FreeRTOSConfig.h | $(BUILD)/obj
+	$(CC) $(CPPFLAGS) $(CFLAGS) -MMD -c -o $@ $<
+
+$(BUILD)/obj/%.o: %.S FreeRTOSConfig.h | $(BUILD)/obj
+	$(CC) $(CPPFLAGS) $(ASFLAGS) -MMD -c -o $@ $<
+
+$(BUILD)/obj:
+	mkdir -p $@
+
+clean:
+	rm -rf $(BUILD)
+
+.PHONY: clean
+-include $(OBJS:.o=.d)
