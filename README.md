@@ -13,6 +13,10 @@ else.
 | `rustvisor/` | What the hypervisor needs and FreeRTOS does not provide: the image header, the entry and EL1 vectors (`start.S`), interrupt dispatch by INTID and the tick on the virtual timer (`rustvisor.c`, `rustvisor.h`), and the linker script (`sections.ld`). |
 | `rustvisor.mk` | The make fragment a Guest includes. |
 | `demo/` | A Guest with two tasks, a queue and the tick, for Guest 0 on C0C0. |
+| `can/` | A Guest that sends CAN FD frames to itself on one M_CAN, with its own small M_CAN driver (`mcan.c`), for Guest 0 on C0C0 under rustvisor's `can` deployment. |
+
+What a rustvisor Guest must do and avoid, whatever its OS, is in rustvisor's
+`docs/18-guest-porting.md`; this repository is its worked example.
 
 Clone with the kernel:
 
@@ -110,10 +114,46 @@ Update this README's version line when you change the kernel tag.
 
 ## Status
 
-The port and the demo build without warnings. The SDK's offline ELF check
-(`tools/t32/offline/elf_check.py`) passes with the demo as Guest 0. **It has
-not run on the board yet.** That is rustvisor roadmap G0, which also needs
-a deployment that gives C0C0 PPI 27.
+The port and the demo build without warnings, and the demo passes the SDK's
+offline ELF check (`tools/t32/offline/elf_check.py`) as Guest 0.
+
+**Board-verified on 2026-11-30.** The SDK's board case `guest-rtos`
+(`cargo board run -y guest-rtos`) ran the demo as Guest 0 on C0C0 under the
+`hypervisor` bin, whose deployment gives C0C0 PPI 27 at priority `0xA0`. All
+ten checks passed. While the runner waited 3 s:
+
+- the Guest counted 3010 ticks, about what 1000 Hz from `CNTFRQ` gives (a
+  rough cross-check: no check measures the interval);
+- each task ran 301 rounds, and every queue value arrived in order;
+- `ABI_VERSION` returned OK with version 0.1, the ABI of that day (0.2 since rustvisor I3);
+- no failure code was written, and EL2 recorded no stop.
+
+This is rustvisor roadmap G0. Only one core is tested; the caches and the EL1
+MPU are off.
+
+## The CAN Guest
+
+`can/` drives M_CAN_1 of the SR6P6's CAN subsystem 0 in the controller's
+internal loopback: what it sends it receives, its Tx pin stays recessive,
+and nothing needs wiring. CAN FD, 500 kbit/s nominal and 2 Mbit/s data
+phase on a 40 MHz CAN clock, 64-byte frames: 100 polled, then 100 woken by
+the controller's interrupt line 0 (SPI 176). `can/main.c` has the mailbox
+layout.
+
+The Guest touches only what rustvisor's `can` deployment
+(`tests/boards/sr6p6-boot`, feature `can`) gives it: M_CAN_1's registers
+and its 4 KiB quarter of the subsystem's message RAM. The hypervisor turns
+on the CAN clock (`CAN_CLK0`) and the subsystem's clocks when it grants the
+controller, and routes the interrupt; the driver never writes a clock, a
+reset, a pin or the GIC. It is written from RM0496 chapter 57 rather than
+taken from ST's StellarSDK, whose CAN driver is ST-licensed and also sets
+up clocks and interrupts itself. The message RAM's ECC takes only 32-bit
+writes; the hypervisor zeroes the whole RAM before the Guest starts, and
+the driver zeroes its part again, word by word, before using it.
+
+Status: board-verified 2026-12-01 with the SDK's board case `guest-rtos-can`:
+all 100 polled and 100 interrupt-driven 64-byte frames came back intact, with
+bit rate switching, no error counts, and CAN_CLK0 read as 40 MHz.
 
 ## Licence
 

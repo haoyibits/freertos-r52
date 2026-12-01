@@ -1,0 +1,8 @@
+/* The CAN Guest's windows: Guest 0 on C0C0, as demo/memory.ld (bsp-sr6p6
+ * memory.rs: NVM 0x28010000-0x283BFFFF, RAM 0x60010000-0x6003FFFF). The
+ * first 64 bytes of RAM are the mailbox (main.c), so `ram` starts after
+ * them. */
+MEMORY {
+    nvm (rx) : ORIGIN = 0x28010000, LENGTH = 0x3B0000
+    ram (rw) : ORIGIN = 0x60010040, LENGTH = 0x30000 - 64
+}
