@@ -1,4 +1,4 @@
-# The four Guests of the CAN gateway (rustvisor docs/24-freertos-can-gateway-plan.md,
+# The four Guests of the CAN gateway (rustvisor docs/archive/can_gateway_plan.md,
 # G-CAN), under rustvisor's `can-gw` deployment (tests/boards/sr6p6-boot):
 #
 #   make SLOT=0     build/slot0/can-gw-slot0.elf   the gateway, C0C0
@@ -21,7 +21,7 @@
 #                   gateway sending each frame once, with no automatic
 #                   retransmission (CCCR.DAR), acknowledged or not
 #   make SLOT=n CACHE=on       build/slotn-cache/...   with the EL1 MPU and
-#                   both caches on (rustvisor/start.S; rustvisor docs/24
+#                   both caches on (rustvisor/start.S; rustvisor docs/archive/can_gateway_plan.md
 #                   G-CAN ⑧); also with CAN_XFER=dma, build/slot0-dma-cache
 #   make all-slots [CACHE=on]  all four
 #   make clean

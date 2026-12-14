@@ -1,4 +1,4 @@
-/* The CAN gateway: slot 0, C0C0, VM0 (rustvisor docs/24 §3).
+/* The CAN gateway: slot 0, C0C0, VM0 (rustvisor docs/archive/can_gateway_plan.md §3).
  *
  * VM0 owns M_CAN_1, in internal loopback (500 kbit/s, 2 Mbit/s data phase
  * with bit rate switching, CAN_CLK0 40 MHz, as freertos-r52 can/), and a
@@ -10,7 +10,7 @@
  *           SocketCAN canfd_frame, checks its form and that the whitelist
  *           gives its ID to the VM of the channel it came on (the frame
  *           names no sender), and queues it in M_CAN_1's Tx queue, or
- *           answers an error frame (docs/24 §3.2);
+ *           answers an error frame (docs/archive/can_gateway_plan.md §3.2);
  *   CanRx   woken by M_CAN_1's line 0 (SPI 176): takes each frame from Rx
  *           FIFO 0 and writes it unchanged to the Slaves subscribed to its
  *           ID, then rings the doorbell of Slaves 1 and 2.
@@ -39,7 +39,7 @@
  * A third, lowest-priority task owns the FDX link (cli.c): it prints what
  * the other two post and answers `help`, `stat`, `stat clear`, `sub` (the
  * two tables), `auto <n>`, G-CAN ④'s measured run: quiet, it waits for GO in the start
- * word (MB_GO) and writes DONE once `n` more frames have come off the bus,
+ * word (MB_GO) and writes DONE once `n` auto echoes have come off the bus,
  * and `send <can> <id> <hex>`, a debugging aid: the gateway itself queues
  * one frame on the controller named (`can2` or `can3` with CAN_BUS=wire,
  * `can1` otherwise), exactly the bytes given, zero-padded to a CAN FD
@@ -62,6 +62,7 @@
 #include "rustvisor_guest.h"
 
 #include "cangw.h"
+#include "demo_payload.h"
 #include "cli.h"
 #include "mcan.h"
 #ifdef CAN_XFER_DMA
@@ -244,6 +245,9 @@ static SemaphoreHandle_t xIpcLock;
 static SemaphoreHandle_t xSendLock;
 /* Frames `send` queued: in `stat`, not in the mailbox. */
 static uint32_t ulConsoleSent;
+/* The receive task counts only compact auto echoes while GO is active.
+ * The CLI resets the counter before announcing readiness. */
+static volatile uint32_t ulAutoRx;
 static TaskHandle_t xTxTask, xRxTask;
 /* A ring of Slave n's doorbell answered BUSY: rung again by CanTx. */
 static volatile uint32_t aulOwed[ SLAVES ];
@@ -268,7 +272,7 @@ static void prvRing( uint32_t ulSlave )
 
     if( rv_notify( ulDoorbell ) == RV_NOTIFY_BUSY )
     {
-        /* The message is in the queue; CanTx rings again (docs/24 §3.2). */
+        /* The message is in the queue; CanTx rings again (docs/archive/can_gateway_plan.md §3.2). */
         aulOwed[ ulSlave - 1u ] = 1;
         prvCount( MB_GW_BUSY );
     }
@@ -302,7 +306,7 @@ static int prvDeliver( uint32_t ulSlave, const struct canfd_frame * pxFrame )
 
 /* ---- CanTx: requests to the bus ----------------------------------------- */
 
-/* Answers a refused request with an error frame (docs/24 §3.1). */
+/* Answers a refused request with an error frame (docs/archive/can_gateway_plan.md §3.1). */
 static void prvReject( uint32_t ulSlave, const struct canfd_frame * pxRequest, uint32_t ulReason )
 {
     struct canfd_frame xReply = { .can_id = CAN_ERR_FLAG, .len = CAN_ERR_DLC };
@@ -319,7 +323,7 @@ static void prvReject( uint32_t ulSlave, const struct canfd_frame * pxRequest, u
     vCliPost( &xEvent );
 }
 
-/* A request as docs/24 §3.2 allows it: the slot holds exactly the frame, a
+/* A request as docs/archive/can_gateway_plan.md §3.2 allows it: the slot holds exactly the frame, a
  * CAN FD data frame with an 11-bit ID and nothing reserved set. */
 static int prvWellFormed( const struct canfd_frame * pxRequest, uint32_t ulLength )
 {
@@ -527,41 +531,50 @@ static void prvTxTask( void * pvParameters )
     ( void ) pvParameters;
     prvSetup();
 
+    uint32_t ulFirst = 0;
     for( ; ; )
     {
-        /* A doorbell, or the next tick: Slave 3 is polled every tick. */
+        /* A doorbell or the next tick. Take one request per Slave per
+         * round, at most one queue depth per wake. A producer can refill
+         * its slots while we run. Never wait for its queue to empty. */
         ( void ) ulTaskNotifyTake( pdTRUE, 1 );
-
         for( uint32_t i = 0; i < SLAVES; i++ )
         {
             if( aulOwed[ i ] != 0u )
             {
                 prvRing( i + 1u );
             }
+        }
 
-            for( ; ; )
+        for( uint32_t round = 0; round < QUEUE_SLOTS; round++ )
+        {
+            int xProgress = 0;
+
+            for( uint32_t n = 0; n < SLAVES; n++ )
             {
-                /* Zeroed: a refusal of a request too short to hold an ID
-                 * still names one. */
+                uint32_t i = ( ulFirst + n ) % SLAVES;
+                /* Even a short malformed request has a defined ID. */
                 struct canfd_frame xRequest = { .can_id = 0 };
                 uint32_t ulLength = 0;
-                int32_t lStatus;
 
                 xSemaphoreTake( xIpcLock, portMAX_DELAY );
-                lStatus = rv_ipc_recv( &xEndpoints[ i ], ( uint8_t * ) &xRequest, sizeof( xRequest ), &ulLength );
+                int32_t lStatus = rv_ipc_recv( &xEndpoints[ i ], ( uint8_t * ) &xRequest,
+                                               sizeof( xRequest ), &ulLength );
                 xSemaphoreGive( xIpcLock );
 
-                /* EMPTY, NOT_CONNECTED (the Slave has not opened its end),
-                 * or an error: nothing to take now. BUFFER_TOO_SMALL
-                 * cannot happen: a slot holds 72 bytes, CANFD_MTU. */
-                if( lStatus != RV_IPC_OK )
+                if( lStatus == RV_IPC_OK )
                 {
-                    break;
+                    xProgress = 1;
+                    prvRequest( i + 1u, &xRequest, ulLength );
                 }
+            }
 
-                prvRequest( i + 1u, &xRequest, ulLength );
+            if( !xProgress )
+            {
+                break;
             }
         }
+        ulFirst = ( ulFirst + 1u ) % SLAVES;
     }
 }
 
@@ -579,12 +592,19 @@ static void prvRoute( const McanFrame_t * pxFrame, uint32_t ulPort )
     uint32_t ulDelivered = 0, ulDropped = 0;
 
     prvCount( MB_GW_RX );
+    if( ( MAILBOX[ MB_GO ] == GO_WORD ) && ( ulSource != 0u ) &&
+        ( ulMask == SLAVE_BIT( ulSource ) ) && ( pxFrame->ucLength == DEMO_TRAILER ) &&
+        ( memcmp( pxFrame->aucData, DEMO_TAG, 3 ) == 0 ) && ( pxFrame->aucData[ 3 ] != 0xFFu ) )
+    {
+        ulAutoRx++;
+    }
 
     /* The frame as the bus carried it. */
     struct canfd_frame xOut = {
         .can_id = pxFrame->ulId,
         .len = pxFrame->ucLength,
-        .flags = ( uint8_t ) ( CANFD_FDF | ( pxFrame->ucBrs ? CANFD_BRS : 0u ) ),
+        .flags = ( uint8_t ) ( CANFD_FDF | ( pxFrame->ucBrs ? CANFD_BRS : 0u ) |
+                              ( pxFrame->ucEsi ? CANFD_ESI : 0u ) ),
     };
     memcpy( xOut.data, pxFrame->aucData, pxFrame->ucLength );
 
@@ -624,18 +644,25 @@ static void prvRxTask( void * pvParameters )
         ( void ) ulTaskNotifyTake( pdTRUE, pdMS_TO_TICKS( 10 ) );
 
         McanFrame_t xFrame;
+        int xStatus;
 
-        while( prvCanReceive( &xFrame ) == MCAN_OK )
+        while( ( xStatus = prvCanReceive( &xFrame ) ) != MCAN_ERR_EMPTY )
         {
-            prvRoute( &xFrame, 0u );
+            if( xStatus == MCAN_OK )
+            {
+                prvRoute( &xFrame, 0u );
+            }
         }
 
 #ifdef CAN_BUS_WIRE
         /* What `send can3` put on the bus. Only this task reads M_CAN_2's
          * Rx FIFO; CanTx and `send` touch only its Tx queue. */
-        while( xMcanReceive( &xCanTx, &xFrame ) == MCAN_OK )
+        while( ( xStatus = xMcanReceive( &xCanTx, &xFrame ) ) != MCAN_ERR_EMPTY )
         {
-            prvRoute( &xFrame, 1u );
+            if( xStatus == MCAN_OK )
+            {
+                prvRoute( &xFrame, 1u );
+            }
         }
 
         /* For the board check, which cannot read the controllers (their
@@ -933,10 +960,12 @@ static void prvConsoleSend( uint32_t argc, char * argv[] )
 static void prvAuto( uint32_t ulCount )
 {
     TickType_t xStart = xTaskGetTickCount();
-    uint32_t ulFirst;
-
-    vCliSay( "ok auto" );
+    /* CanRx may run before this task sees GO. Arm before advertising
+     * readiness, and retire any stale GO from a previous timeout. */
     ulUiQuiet = 1;
+    MAILBOX[ MB_GO ] = 0;
+    ulAutoRx = 0;
+    vCliSay( "ok auto" );
 
     while( MAILBOX[ MB_GO ] != GO_WORD )
     {
@@ -950,22 +979,18 @@ static void prvAuto( uint32_t ulCount )
         vTaskDelay( 1 );
     }
 
-    ulFirst = MAILBOX[ MB_GW_RX ];
     xStart = xTaskGetTickCount();
 
-    while( ( ( MAILBOX[ MB_GW_RX ] - ulFirst ) < ulCount ) &&
+    while( ( ulAutoRx < ulCount ) &&
            ( ( xTaskGetTickCount() - xStart ) <= AUTO_RUN_TICKS ) )
     {
         vTaskDelay( pdMS_TO_TICKS( 5 ) );
     }
 
-    uint32_t ulTaken = MAILBOX[ MB_GW_RX ] - ulFirst;
+    uint32_t ulTaken = ulAutoRx;
 
-    /* Not DONE when frames are missing: the debugger's wait then fails. */
-    if( ulTaken >= ulCount )
-    {
-        MAILBOX[ MB_GO ] = DONE_WORD;
-    }
+    /* Leave a failed run disarmed. The debugger waits for DONE only. */
+    MAILBOX[ MB_GO ] = ulTaken >= ulCount ? DONE_WORD : 0u;
 
     ulUiQuiet = 0;
 
@@ -1047,6 +1072,7 @@ int main( void )
     MAILBOX[ MB_VERSION_R0 ] = xRvHvc( RV_FN_ABI_VERSION, 0, 0, 0 ).r0;
     MAILBOX[ MB_PROGRESS ] = PROGRESS_HVC;
 
+    vCliCreateQueue();
     xIpcLock = xSemaphoreCreateMutex();
     xSendLock = xSemaphoreCreateMutex();
 

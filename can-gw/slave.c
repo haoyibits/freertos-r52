@@ -1,4 +1,4 @@
-/* A Slave of the CAN gateway: slots 1-3 (rustvisor docs/24 §2.1, §5).
+/* A Slave of the CAN gateway: slots 1-3 (rustvisor docs/archive/can_gateway_plan.md §2.1, §5).
  *
  * One source for all three; SLOT (1, 2 or 3, from the Makefile) picks the
  * channel and how the Slave learns of a message:
@@ -22,11 +22,10 @@
  * `n` frames under its echo ID one at a time, each after the last one came
  * back, and writes DONE.
  *
- * Every frame a Slave sends carries its CNTVCT, low word, in the last four
- * data bytes (the demo payload's convention, not the frame's), so the
- * receiver of a frame of four bytes or more prints the end-to-end time. That needs the
+ * Timed frames carry a demo trailer (demo_payload.h). Raw frames retain
+ * every data byte and have no end-to-end time. Timing needs the
  * cores' counters aligned: against the ETM's clock they agree to within
- * 0.16 us on C0C1, C1C0 and C1C1 (rustvisor docs/24 §7, G-CAN ④).
+ * 0.16 us on C0C1, C1C0 and C1C1 (rustvisor docs/archive/can_gateway_plan.md §7, G-CAN ④).
  */
 #include <stdint.h>
 #include <string.h>
@@ -38,6 +37,7 @@
 #include "rustvisor_guest.h"
 
 #include "cangw.h"
+#include "demo_payload.h"
 #include "cli.h"
 
 #if ( SLOT == 1 )
@@ -78,14 +78,14 @@
 #define AUTO_ECHO_TICKS pdMS_TO_TICKS( 50 )
 #define AUTO_GO_TICKS   pdMS_TO_TICKS( 60000 )
 #define AUTO_MAX        255u
-/* Data bytes a command may give: 64 less the stamp. */
-#define USER_MAX        ( CANFD_MAX_DLEN - STAMP_BYTES )
+/* Long commands use the full data area without timing. */
+#define USER_MAX        CANFD_MAX_DLEN
 /* The Slaves other than this one. */
 #define OTHERS          ( ALL_SLAVES & ~SLAVE_BIT( VM ) )
 
 enum
 {
-    EV_RX = 1,      /* ucA source VM, usId, ucLength, ulValue e2e ticks */
+    EV_RX = 1,      /* ucA ID owner, ucB timed, usId, ucLength, ulValue e2e ticks */
     EV_REJECT,      /* ulValue the refused can_id, ucB reason */
 };
 
@@ -128,37 +128,32 @@ static void prvRing( void )
 #endif
 }
 
-/* Sends `ulLength` data bytes under `ulId` as a CAN FD frame with bit rate
- * switching, stamped: the data padded with zeros to a CAN FD length, the
- * stamp in the last four bytes. Returns the IPC status and, through
- * `pulStamp`, the stamp. */
-static int32_t prvSend( uint32_t ulId, const uint8_t * pucData, uint32_t ulLength, uint32_t * pulStamp )
+/* A timed echo contains a one-byte round number. Stamp immediately before
+ * publishing, after taking the endpoint lock. */
+static int32_t prvSend( uint32_t ulId, const uint8_t * pucData, uint32_t ulLength, int xEcho )
 {
     struct canfd_frame xFrame = { .can_id = ulId, .flags = CANFD_FDF | CANFD_BRS };
-    uint8_t ucLength = ucCangwFdLength( ulLength + STAMP_BYTES );
-    uint32_t ulStamp;
     int32_t lStatus;
 
-    memcpy( xFrame.data, pucData, ulLength );
-    xFrame.len = ucLength;
-
+    int xTimed = xDemoEncode( &xFrame, pucData, ulLength, xEcho );
     xSemaphoreTake( xIpcLock, portMAX_DELAY );
     ++ulSent;
-    ulStamp = ( uint32_t ) ullCangwNow();
-    memcpy( &xFrame.data[ ucLength - STAMP_BYTES ], &ulStamp, STAMP_BYTES );
-    ulEchoStamp = ulStamp;
-    lStatus = rv_ipc_send( &xEndpoint, ( const uint8_t * ) &xFrame, FRAME_HEADER + ucLength );
+    if( xTimed )
+    {
+        uint32_t ulStamp = ( uint32_t ) ullCangwNow();
+        memcpy( &xFrame.data[ xFrame.len - STAMP_BYTES ], &ulStamp, STAMP_BYTES );
+        if( xEcho )
+        {
+            ulEchoStamp = ulStamp;
+        }
+    }
+    lStatus = rv_ipc_send( &xEndpoint, ( const uint8_t * ) &xFrame, FRAME_HEADER + xFrame.len );
     xSemaphoreGive( xIpcLock );
 
     if( lStatus == RV_IPC_OK )
     {
         prvCount( MB_SL_SENT );
         prvRing();
-    }
-
-    if( pulStamp != NULL )
-    {
-        *pulStamp = ulStamp;
     }
 
     return lStatus;
@@ -183,7 +178,7 @@ static void prvTake( const struct canfd_frame * pxFrame, uint32_t ulLength )
 {
     uint32_t ulNow = ( uint32_t ) ullCangwNow();
 
-    /* Not a frame as docs/24 §3.1 sends one: ignored. */
+    /* Not a frame as docs/archive/can_gateway_plan.md §3.1 sends one: ignored. */
     if( ( ulLength < FRAME_HEADER ) || ( pxFrame->len > CANFD_MAX_DLEN ) ||
         ( ulLength != FRAME_HEADER + pxFrame->len ) || ( ucCangwFdLength( pxFrame->len ) != pxFrame->len ) )
     {
@@ -217,19 +212,20 @@ static void prvTake( const struct canfd_frame * pxFrame, uint32_t ulLength )
     uint32_t ulStamp = 0, ulTicks = 0;
     uint32_t ulData = pxFrame->len;
 
-    if( pxFrame->len >= STAMP_BYTES )
+    const uint8_t * pucData = pxFrame->data;
+    int xTimed = xDemoDecode( pxFrame, &pucData, &ulData, &ulStamp );
+    if( xTimed )
     {
-        ulData -= STAMP_BYTES;
-        memcpy( &ulStamp, &pxFrame->data[ ulData ], STAMP_BYTES );
         ulTicks = ulNow - ulStamp;
     }
 
     prvCount( MB_SL_RECEIVED );
 
-    /* The whitelist names the sender (docs/24 §3.2). */
+    /* The whitelist names the sender (docs/archive/can_gateway_plan.md §3.2). */
     uint32_t ulSource = ulCangwSender( pxFrame->can_id & CAN_SFF_MASK );
 
-    if( ( ulWaiting == WAIT_ECHO ) && ( ulSource == VM ) && ( ulStamp == ulEchoStamp ) )
+    if( xTimed && ( pxFrame->len == DEMO_TRAILER ) && ( ulWaiting == WAIT_ECHO ) &&
+        ( pxFrame->can_id == ulCangwIdFor( VM, SLAVE_BIT( VM ) ) ) && ( ulStamp == ulEchoStamp ) )
     {
         MAILBOX[ MB_SL_ECHO_TICKS ] = ulTicks;
         ulWaiting = 0;
@@ -237,10 +233,10 @@ static void prvTake( const struct canfd_frame * pxFrame, uint32_t ulLength )
     }
 
     UiEvent_t xEvent = {
-        .ucKind = EV_RX, .ucA = ( uint8_t ) ulSource,
+        .ucKind = EV_RX, .ucA = ( uint8_t ) ulSource, .ucB = ( uint8_t ) xTimed,
         .usId = ( uint16_t ) pxFrame->can_id, .ucLength = ( uint8_t ) ulData, .ulValue = ulTicks,
     };
-    memcpy( xEvent.aucData, pxFrame->data, ulData < sizeof( xEvent.aucData ) ? ulData : sizeof( xEvent.aucData ) );
+    memcpy( xEvent.aucData, pucData, ulData < sizeof( xEvent.aucData ) ? ulData : sizeof( xEvent.aucData ) );
     vCliPost( &xEvent );
 }
 
@@ -293,14 +289,14 @@ static void prvRxTask( void * pvParameters )
 /* ---- the self-test ------------------------------------------------------ */
 
 /* Sends until the channel is up (the gateway may open its end later). */
-static int32_t prvSendWhenUp( uint32_t ulId, uint32_t * pulStamp )
+static int32_t prvSendWhenUp( uint32_t ulId )
 {
-    static const uint8_t aucHello[ 4 ] = { 'h', 'i', '0' + VM, 0 };
+    static const uint8_t ucHello = 0xFFu;
     int32_t lStatus;
 
     for( uint32_t i = 0; i < 1000u; i++ )
     {
-        lStatus = prvSend( ulId, aucHello, sizeof( aucHello ), pulStamp );
+        lStatus = prvSend( ulId, &ucHello, 1, 1 );
 
         if( lStatus != RV_IPC_NOT_CONNECTED )
         {
@@ -319,7 +315,7 @@ static void prvSelfTest( void )
     ulWaiting = WAIT_ECHO;
     ( void ) ulTaskNotifyTake( pdTRUE, 0 );
 
-    if( prvSendWhenUp( ulCangwIdFor( VM, SLAVE_BIT( VM ) ), NULL ) != RV_IPC_OK )
+    if( prvSendWhenUp( ulCangwIdFor( VM, SLAVE_BIT( VM ) ) ) != RV_IPC_OK )
     {
         MAILBOX[ MB_FAILURE ] = 0x5E000001u;
         return;
@@ -339,7 +335,7 @@ static void prvSelfTest( void )
     static const uint8_t ucNone = 0;
     const uint32_t ulOther = VM % 3u + 1u;
 
-    if( prvSend( ulCangwIdFor( ulOther, SLAVE_BIT( ulOther ) ), &ucNone, 0, NULL ) != RV_IPC_OK )
+    if( prvSend( ulCangwIdFor( ulOther, SLAVE_BIT( ulOther ) ), &ucNone, 0, 0 ) != RV_IPC_OK )
     {
         MAILBOX[ MB_FAILURE ] = 0x5E000003u;
         return;
@@ -394,7 +390,7 @@ static void prvShow( const UiEvent_t * pxEvent )
         vLineDec( &xLine, RX_IRQ );
         vLineStr( &xLine, " <- " RX_NAME );
 #endif
-        vLineStr( &xLine, " from=VM" );
+        vLineStr( &xLine, pxEvent->ucB ? " from=VM" : " id_owner=VM" );
         vLineDec( &xLine, pxEvent->ucA );
         vLineStr( &xLine, " id=" );
         vLineHex( &xLine, pxEvent->usId );
@@ -409,8 +405,15 @@ static void prvShow( const UiEvent_t * pxEvent )
             vLineStr( &xLine, ".." );
         }
 
-        vLineStr( &xLine, " e2e=" );
-        prvMicroseconds( &xLine, pxEvent->ulValue );
+        if( pxEvent->ucB )
+        {
+            vLineStr( &xLine, " e2e=" );
+            prvMicroseconds( &xLine, pxEvent->ulValue );
+        }
+        else
+        {
+            vLineStr( &xLine, " raw" );
+        }
     }
     else if( pxEvent->ucKind == EV_REJECT )
     {
@@ -441,6 +444,10 @@ static void prvReportSend( uint32_t ulId, const uint8_t * pucData, uint32_t ulLe
     vLineDec( &xLine, ulLength );
     vLineStr( &xLine, " data=" );
     vLineBytes( &xLine, pucData, ulLength );
+    if( ulLength > DEMO_MAX )
+    {
+        vLineStr( &xLine, " raw" );
+    }
 
     if( lStatus == RV_IPC_OK )
     {
@@ -467,11 +474,11 @@ static void prvSendCommand( uint32_t ulId, const char * pcHex )
 
     if( ( lLength < 0 ) || ( ulId > 0x7FFu ) )
     {
-        vCliSay( "error: <id> up to 0x7FF, <hex> up to 60 bytes as digit pairs" );
+        vCliSay( "error: <id> up to 0x7FF, <hex> up to 64 bytes as digit pairs" );
         return;
     }
 
-    prvReportSend( ulId, aucData, ( uint32_t ) lLength, prvSend( ulId, aucData, ( uint32_t ) lLength, NULL ) );
+    prvReportSend( ulId, aucData, ( uint32_t ) lLength, prvSend( ulId, aucData, ( uint32_t ) lLength, 0 ) );
 }
 
 static void prvStat( void )
@@ -555,9 +562,10 @@ static void prvAuto( uint32_t ulCount )
     uint32_t ulEchoed = 0, ulMin = 0xFFFFFFFFu, ulMax = 0, ulSum = 0;
     TickType_t xStart = xTaskGetTickCount();
 
-    vCliSay( "ok auto" );
     ulUiQuiet = 1;
+    MAILBOX[ MB_GO ] = 0;
     MAILBOX[ MB_SL_AUTO_ECHOED ] = 0;
+    vCliSay( "ok auto" );
 
     while( MAILBOX[ MB_GO ] != GO_WORD )
     {
@@ -573,13 +581,11 @@ static void prvAuto( uint32_t ulCount )
 
     for( uint32_t n = 0; n < ulCount; n++ )
     {
-        uint8_t aucData[ 4 ];
-
-        memcpy( aucData, &n, sizeof( aucData ) );
+        uint8_t ucRound = ( uint8_t ) n;
         ulWaiting = WAIT_ECHO;
         ( void ) ulTaskNotifyTake( pdTRUE, 0 );
 
-        if( prvSend( ulId, aucData, sizeof( aucData ), NULL ) != RV_IPC_OK )
+        if( prvSend( ulId, &ucRound, 1, 1 ) != RV_IPC_OK )
         {
             ulWaiting = 0;
             vTaskDelay( 1 );
@@ -687,7 +693,7 @@ static void prvCommand( uint32_t argc, char * argv[] )
 
             memcpy( aucData, &n, sizeof( aucData ) );
 
-            if( prvSend( ulId, aucData, sizeof( aucData ), NULL ) == RV_IPC_OK )
+            if( prvSend( ulId, aucData, sizeof( aucData ), 0 ) == RV_IPC_OK )
             {
                 ulSent++;
             }
@@ -796,6 +802,7 @@ int main( void )
 
     const rv_ipc_queue xQueue = { .slots = QUEUE_SLOTS, .slot_words = QUEUE_WORDS };
 
+    vCliCreateQueue();
     xIpcLock = xSemaphoreCreateMutex();
 
     if( ( xIpcLock == NULL ) || ( ulFrequency == 0u ) ||

@@ -120,11 +120,19 @@ void vCliSay( const char * pcText )
 
 /* ---- the command line --------------------------------------------------- */
 
-void vCliOpen( void )
+void vCliCreateQueue( void )
 {
     xUiQueue = xQueueCreate( UI_QUEUE_LENGTH, sizeof( UiEvent_t ) );
 
-    if( ( xUiQueue == NULL ) || ( rv_fdx_init() != RV_FDX_OK ) )
+    if( xUiQueue == NULL )
+    {
+        vCangwFail( 0xF0000003u );
+    }
+}
+
+void vCliOpen( void )
+{
+    if( rv_fdx_init() != RV_FDX_OK )
     {
         vCangwFail( 0xF0000003u );
     }
@@ -227,6 +235,11 @@ int xCliNumber( const char * pcText, uint32_t * pulValue )
         int xDigit = prvHexDigit( *pcText );
 
         if( ( xDigit < 0 ) || ( ( uint32_t ) xDigit >= ulBase ) )
+        {
+            return -1;
+        }
+
+        if( ulValue > ( UINT32_MAX - ( uint32_t ) xDigit ) / ulBase )
         {
             return -1;
         }

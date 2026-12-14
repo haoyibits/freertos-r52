@@ -4,6 +4,7 @@
 #include <stddef.h>
 
 #include "mcandma.h"
+#include "mcan_rx.h"
 
 /* ---- eDMA ----------------------------------------------------------------- */
 
@@ -89,13 +90,6 @@ static int prvDlc( uint8_t ucLength )
     }
 
     return -1;
-}
-
-static uint8_t prvLength( uint32_t ulDlc )
-{
-    static const uint8_t aucLength[ 16 ] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64 };
-
-    return aucLength[ ulDlc & 0xFu ];
 }
 
 /* One major iteration of `ulBytes` from `ulSource` to `ulDest`, words both
@@ -224,29 +218,14 @@ int xMcanDmaReceive( const McanDma_t * pxDma, McanFrame_t * pxFrame )
     }
 
     const volatile uint32_t * pulSlot = ( const volatile uint32_t * ) pxDma->uxRxSlot;
-    uint32_t ulR0 = pulSlot[ 0 ];
-    uint32_t ulR1 = pulSlot[ 1 ];
-
-    pxFrame->ulId = ( ulR0 >> STD_ID_SHIFT ) & 0x7FFu;
-    pxFrame->ucBrs = ( ulR1 & T1_BRS ) != 0u;
-    pxFrame->ucLength = prvLength( ulR1 >> DLC_SHIFT );
-
-    for( uint32_t i = 0; i < pxFrame->ucLength; i += 4u )
-    {
-        uint32_t ulWord = pulSlot[ 2u + i / 4u ];
-
-        for( uint32_t b = 0; ( b < 4u ) && ( i + b < pxFrame->ucLength ); b++ )
-        {
-            pxFrame->aucData[ i + b ] = ( uint8_t ) ( ulWord >> ( 8u * b ) );
-        }
-    }
+    int xResult = prvDecodeRx( pulSlot, pxFrame );
 
     /* The slot is read: the next request may overwrite it. */
     *prvByte( pxDma->uxEdma, EDMA_CDNE ) = pxDma->ucRxChannel;
     __asm volatile ( "dsb" ::: "memory" );
     *prvByte( pxDma->uxEdma, EDMA_SERQ ) = pxDma->ucRxChannel;
 
-    return MCAN_OK;
+    return xResult;
 }
 
 int xMcanDmaTakeInterrupt( const McanDma_t * pxDma )

@@ -8,7 +8,7 @@
 
 #include "cangw.h"
 
-/* ---- the deployment's tables (docs/24 §3.2) ------------------------------
+/* ---- the deployment's tables (docs/archive/can_gateway_plan.md §3.2) ------------------------------
  *
  * Fixed when the deployment is written, like the shared regions and the
  * doorbells: the gateway only looks them up and never reads meaning into an
@@ -104,26 +104,6 @@ uint32_t ulCangwFrequency( void )
 
     __asm volatile ( "MRC p15, 0, %0, c14, c0, 0" : "=r" ( ulValue ) ); /* CNTFRQ */
     return ulValue;
-}
-
-uint8_t ucCangwFdLength( uint32_t n )
-{
-    static const uint8_t aucFd[] = { 12, 16, 20, 24, 32, 48, 64 };
-
-    if( n <= 8u )
-    {
-        return ( uint8_t ) n;
-    }
-
-    for( uint32_t i = 0; i < sizeof( aucFd ); i++ )
-    {
-        if( n <= aucFd[ i ] )
-        {
-            return aucFd[ i ];
-        }
-    }
-
-    return 0xFFu;
 }
 
 /* ---- FreeRTOS hooks: record and stop ------------------------------------ */

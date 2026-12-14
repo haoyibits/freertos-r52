@@ -168,7 +168,7 @@ though the frame was sent.
 
 `can-gw/` is four Guests from two sources, for rustvisor's `can-gw`
 deployment (`tests/boards/sr6p6-boot`, feature `can-gw`; rustvisor
-`docs/24-freertos-can-gateway-plan.md`, G-CAN):
+`docs/archive/can_gateway_plan.md`, G-CAN):
 
 | slot | core | build | role |
 |---|---|---|---|
@@ -190,13 +190,23 @@ with the SDK's board case `guest-can-gw-wire`: every self-test's frame
 crossed the wire, M_CAN_2 counted no error, and its transmitter delay
 compensation measured about 100 ns through the transceivers (TDCV 20 with
 TDCO 16).
-Each Slave has one channel to the gateway over two shared regions; it sends
-a frame request, the gateway puts it on the bus only if the identifier's
-bits [10:8] are that Slave's VM, and routes each frame it receives by bits
-[7:4]: 0 back to the sender, 1 to 3 to that Slave, F to the others
-(`cangw.h`). A refused request comes back as a reject. Every Slave frame
-carries the sender's CNTVCT in its last four data bytes, and the receiver
-prints the end-to-end time.
+Each Slave has one channel to the gateway over two shared regions.
+CanTx scans all three channels in rounds, one request per Slave, up to
+eight rounds per wake. The starting Slave rotates. M_CAN still arbitrates
+by identifier. The sender whitelist and exact subscriptions are in
+`can-gw/cangw.c`. Both the CPU and DMA drivers consume and skip Classical,
+remote and extended frames. Standard FD frames retain BRS and ESI.
+
+The four Guests should be rebuilt together. SocketCAN and the IPC slots
+are unchanged. The demo reserves a payload trailer (`demo_payload.h`) for
+timing. Slave `send`, `send-to` and `burst` carry the original bytes, zero
+padding, `CGW`, a length byte and the low 32 bits of CNTVCT. Above 56
+user bytes, up to 64, the data travels raw with CAN FD padding and no
+timing. Self-test and `auto` stay at eight bytes, using the byte after
+`CGW` for the round (255 for self-test). Raw data, including gateway
+console traffic, is displayed with its full wire length and no latency
+unless it matches that reserved format. The marker cannot authenticate
+a sender. Use the same payload format for both runs of a timing comparison.
 
 The Guests link rustvisor's `guest-capi` with its `fdx` feature: the IPC
 channel (`rv_ipc_*`), the doorbell (`rv_notify`) and a command line over
@@ -217,8 +227,8 @@ of rustvisor's G-CAN ④ (`t32/debug/can-gw-auto.rvdbg`): each answers
 `ok auto`, stops printing and waits for GO (`0x474F474F`) in mailbox word
 15; then each Slave sends `n` frames to itself, one after the other came
 back, keeps its own echo times in words 11-14, and writes DONE
-(`0x444F4E45`); the gateway writes DONE once `n` frames have come off the
-bus. Each Guest exports `MAILBOX`, the first 64
+(`0x444F4E45`); the gateway arms its counter before `ok auto` and writes DONE after
+`n` compact auto echoes received while GO is active. Each Guest exports `MAILBOX`, the first 64
 bytes of its RAM window; `cangw.h` lists its words.
 
 At start each Slave tests itself once: a frame routed back to itself must

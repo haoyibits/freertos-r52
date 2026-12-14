@@ -1,4 +1,4 @@
-/* The four-core CAN gateway (rustvisor docs/24-freertos-can-gateway-plan.md,
+/* The four-core CAN gateway (rustvisor docs/archive/can_gateway_plan.md,
  * G-CAN): what the gateway (slot 0, C0C0) and the three Slaves (slots 1-3)
  * share. Everything here is fixed by rustvisor's `can-gw` deployment
  * (tests/boards/sr6p6-boot, deployment.rs, and tests/commands `shared`):
@@ -43,7 +43,7 @@
 #define QUEUE_SLOTS     8u
 #define QUEUE_WORDS     20u
 
-/* ---- one message on a channel: a SocketCAN CAN FD frame (docs/24 §3.1) -- */
+/* ---- one message on a channel: a SocketCAN CAN FD frame (docs/archive/can_gateway_plan.md §3.1) -- */
 
 /* Linux include/uapi/linux/can.h, little-endian. A message is the first
  * 8 + len bytes of the frame: 72 at most, one queue slot. Requests and
@@ -81,11 +81,10 @@ struct canfd_frame
 #define REJECT_LENGTH   2u      /* not a well-formed request */
 #define REJECT_BUS      3u      /* M_CAN_1's Tx queue stayed full */
 
-/* The demo payload's convention, not the frame's: a Slave puts its CNTVCT,
- * low word, in the last four data bytes of every frame it sends. */
+/* Timed demo payloads end with CNTVCT[31:0] (demo_payload.h). */
 #define STAMP_BYTES     4u
 
-/* ---- the deployment's tables (docs/24 §3.2, cangw.c) -------------------- */
+/* ---- the deployment's tables (docs/archive/can_gateway_plan.md §3.2, cangw.c) -------------------- */
 
 /* The send whitelist: every identifier has exactly one sender, so a frame
  * from the bus names its source VM by its ID alone. */
@@ -133,7 +132,7 @@ extern volatile uint32_t MAILBOX[ 16 ];
 #define MB_FAILURE      3       /* 0, or what stopped it (cangw.c) */
 #define MB_GO           15      /* `auto`'s start word: GO_WORD, then DONE_WORD */
 
-/* The start word's values (docs/24 §6.2, as rustvisor's tests/commands
+/* The start word's values (docs/archive/can_gateway_plan.md §6.2, as rustvisor's tests/commands
  * guest::GO and guest::DONE): the debugger writes GO_WORD to every Guest
  * that answered `ok auto`; each writes DONE_WORD when its run has ended. */
 #define GO_WORD         0x474F474Fu     /* "GOGO" */
@@ -191,6 +190,24 @@ uint64_t ullCangwNow( void );
 uint32_t ulCangwFrequency( void );
 
 /* The smallest CAN FD data length that holds `n` bytes, or 0xFF past 64. */
-uint8_t ucCangwFdLength( uint32_t n );
+static inline uint8_t ucCangwFdLength( uint32_t n )
+{
+    static const uint8_t aucFd[] = { 12, 16, 20, 24, 32, 48, 64 };
+
+    if( n <= 8u )
+    {
+        return ( uint8_t ) n;
+    }
+
+    for( uint32_t i = 0; i < sizeof( aucFd ); i++ )
+    {
+        if( n <= aucFd[ i ] )
+        {
+            return aucFd[ i ];
+        }
+    }
+
+    return 0xFFu;
+}
 
 #endif /* CANGW_H */

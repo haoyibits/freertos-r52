@@ -1,6 +1,6 @@
 /* Moving M_CAN frames with eDMA through the M_CAN's DMA interface (DMU),
  * for a FreeRTOS Guest under rustvisor that is given a whole eDMA instance
- * and a DMA buffer (rustvisor docs/24-freertos-can-gateway-plan.md §3.3,
+ * and a DMA buffer (rustvisor docs/archive/can_gateway_plan.md §3.3,
  * the `can-gw-dma` deployment).
  *
  * The DMU maps the element at the put index of the Tx FIFO or queue, and
@@ -64,7 +64,7 @@ int xMcanDmaInit( const McanDma_t * pxDma );
 int xMcanDmaSend( const McanDma_t * pxDma, const McanFrame_t * pxFrame );
 
 /* The frame the Rx channel brought, if it has finished one; then enable
- * it for the next. MCAN_ERR_EMPTY otherwise. */
+ * it for the next, even on MCAN_ERR_FORMAT. MCAN_ERR_EMPTY otherwise. */
 int xMcanDmaReceive( const McanDma_t * pxDma, McanFrame_t * pxFrame );
 
 /* For the done interrupt of the channels' group: clear both channels'

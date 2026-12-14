@@ -70,6 +70,7 @@ typedef struct
     uint32_t ulId;          /* 11-bit standard identifier */
     uint8_t ucLength;       /* data bytes: 0-8, 12, 16, 20, 24, 32, 48, 64 */
     uint8_t ucBrs;          /* nonzero: data phase at the data bit rate */
+    uint8_t ucEsi;          /* Rx only: error state indicator from R0 */
     uint8_t aucData[ 64 ];
 } McanFrame_t;
 
@@ -80,6 +81,7 @@ typedef struct
 #define MCAN_ERR_FULL         ( -3 )    /* the Tx FIFO or queue is full */
 #define MCAN_ERR_EMPTY        ( -4 )    /* the Rx FIFO is empty */
 #define MCAN_ERR_LENGTH       ( -5 )    /* not a CAN FD data length */
+#define MCAN_ERR_FORMAT       ( -6 )    /* consumed an unsupported Rx element */
 
 /* Zero the port's part of the message RAM with word writes (its ECC takes
  * only 32-bit writes, RM0496 §56.8.1, and a word read before it was ever
@@ -96,7 +98,8 @@ int xMcanStart( const McanPort_t * pxPort );
  * in both modes while TXFQS.TFQF is 0 (RM0496 §57.2.11.3, §57.2.11.4). */
 int xMcanSend( const McanPort_t * pxPort, const McanFrame_t * pxFrame );
 
-/* Take the oldest frame from Rx FIFO 0. */
+/* Take one Rx FIFO 0 element. On MCAN_ERR_FORMAT it was acknowledged
+ * without copying its payload. Continue draining until MCAN_ERR_EMPTY. */
 int xMcanReceive( const McanPort_t * pxPort, McanFrame_t * pxFrame );
 
 /* Raise interrupt line 0 for each new frame in Rx FIFO 0 (IE.RF0NE on

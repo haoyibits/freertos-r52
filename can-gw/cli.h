@@ -2,7 +2,7 @@
  * rv_fdx_*), and a small line formatter: no printf, so nothing from newlib
  * that needs a heap or system calls.
  *
- * One task owns the link (docs/24 §4.2): only the CLI task calls
+ * One task owns the link (docs/archive/can_gateway_plan.md §4.2): only the CLI task calls
  * vCliPoll and xCliSend. Other tasks and interrupts hand it UiEvent_t
  * records through xCliPost, which never blocks and drops when the queue is
  * full.
@@ -46,6 +46,9 @@ void vCliSay( const char * pcText );
 /* Called by vCliPoll for each command: argv[0] is the command. */
 typedef void ( * CliHandler_t )( uint32_t argc, char * argv[] );
 
+/* Called before the scheduler can run any event producer. */
+void vCliCreateQueue( void );
+
 /* Opens the link (rv_fdx_init); stops the Guest if that fails. */
 void vCliOpen( void );
 
@@ -75,7 +78,7 @@ typedef struct
     uint8_t aucData[ 12 ];  /* the first data bytes */
 } UiEvent_t;
 
-/* The queue the CLI task drains; created by vCliOpen. */
+/* The queue the CLI task drains; created by vCliCreateQueue. */
 extern QueueHandle_t xUiQueue;
 /* 1 while events are not wanted (G-CAN ④'s automatic runs). */
 extern volatile uint32_t ulUiQuiet;

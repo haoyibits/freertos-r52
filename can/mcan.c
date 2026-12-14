@@ -4,6 +4,7 @@
 #include <stddef.h>
 
 #include "mcan.h"
+#include "mcan_rx.h"
 
 /* ---- registers ----------------------------------------------------------- */
 
@@ -130,13 +131,6 @@ static int prvDlc( uint8_t ucLength )
     }
 
     return -1;
-}
-
-static uint8_t prvLength( uint32_t ulDlc )
-{
-    static const uint8_t aucLength[ 16 ] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64 };
-
-    return aucLength[ ulDlc & 0xFu ];
 }
 
 static int prvWaitInit( const McanPort_t * pxPort, uint32_t ulWanted )
@@ -286,26 +280,11 @@ int xMcanReceive( const McanPort_t * pxPort, McanFrame_t * pxFrame )
 
     uint32_t ulIndex = RXF0S_F0GI( ulStatus );
     volatile uint32_t * pulElement = prvRam( pxPort, prvRxFifoOffset( pxPort ) + ulIndex * ELEMENT_BYTES );
-    uint32_t ulR0 = pulElement[ 0 ];
-    uint32_t ulR1 = pulElement[ 1 ];
-
-    pxFrame->ulId = ( ulR0 >> STD_ID_SHIFT ) & 0x7FFu;
-    pxFrame->ucBrs = ( ulR1 & T1_BRS ) != 0u;
-    pxFrame->ucLength = prvLength( ulR1 >> DLC_SHIFT );
-
-    for( uint32_t i = 0; i < pxFrame->ucLength; i += 4u )
-    {
-        uint32_t ulWord = pulElement[ 2u + i / 4u ];
-
-        for( uint32_t b = 0; ( b < 4u ) && ( i + b < pxFrame->ucLength ); b++ )
-        {
-            pxFrame->aucData[ i + b ] = ( uint8_t ) ( ulWord >> ( 8u * b ) );
-        }
-    }
+    int xResult = prvDecodeRx( pulElement, pxFrame );
 
     *prvReg( pxPort, RXF0A ) = ulIndex;
 
-    return MCAN_OK;
+    return xResult;
 }
 
 void vMcanEnableRxInterrupt( const McanPort_t * pxPort )
