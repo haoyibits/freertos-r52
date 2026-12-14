@@ -9,6 +9,10 @@
  * A32, so exceptions are taken in A32 too (SCTLR.TE = 0) and the vector
  * table is A32. Code compiled as T32 is called through BLX as usual.
  *
+ * Caches: off unless built with RV_GUEST_CACHE (make CACHE=on), which
+ * turns on the EL1 MPU with one region and both caches; see the SCTLR
+ * values below.
+ *
  * Modes: Supervisor runs the start-up, main() until vTaskStartScheduler(),
  * and the body of every IRQ (the port switches to it to allow nesting);
  * IRQ mode only saves LR and SPSR; tasks run in System mode on their own
@@ -36,6 +40,52 @@ _start:
     ldr     r0, =rv_vectors
     mcr     p15, 0, r0, c12, c0, 0      /* VBAR: own vectors first */
 
+#ifdef RV_GUEST_CACHE
+    /* The EL1 MPU's one region, region 0: the cached part of the RAM
+     * window, [__cached_start__, __cached_end__) (sections.ld), which only
+     * this core reads and writes. Registers: Armv8-R AArch32 supplement
+     * DDI 0568A.c E2.2.9 PRBAR, E2.2.11 PRLAR, PRSELR, MAIR0.
+     *
+     * MAIR0 Attr0 = 0xBB: Normal, Write-Through non-transient, read- and
+     * write-allocate, inner and outer; the R52 data cache is write-through
+     * only, and the hypervisor's stage 2 gives the window the same
+     * (bsp_sr6p6 mpu_regions ATTR_NORMAL_WT). Stage 1 and stage 2 combine
+     * to Write-Through cacheable (DDI 0568 C1.2.2, Table C1-2). */
+    ldr     r0, =0xBB
+    mcr     p15, 0, r0, c10, c2, 0      /* MAIR0: Attr0, the rest 0 */
+    mov     r0, #0
+    mcr     p15, 0, r0, c6, c2, 1       /* PRSELR = 0 */
+    /* PRBAR: BASE, SH 00 Non-shareable (one core), AP 00 read/write at
+     * EL1 only (FreeRTOS tasks run in System mode), XN 1. */
+    ldr     r0, =__cached_start__
+    orr     r0, r0, #1
+    mcr     p15, 0, r0, c6, c3, 0
+    /* PRLAR: LIMIT the last 64-byte granule, AttrIndx 0, EN 1. */
+    ldr     r0, =__cached_limit__
+    orr     r0, r0, #1
+    mcr     p15, 0, r0, c6, c3, 1
+    dsb
+    isb
+
+    /* SCTLR written in full (Cortex-R52 TRM 100026_0104, 4.3.92): as the
+     * value below without RV_GUEST_CACHE, with
+     *   BR      bit 17 = 1  privileged accesses no region covers take the
+     *                       EL1 default memory map (DDI 0568 C1.3.1)
+     *   I       bit 12 = 1  instruction caching
+     *   C       bit 2  = 1  data caching
+     *   M       bit 0  = 1  EL1 MPU on
+     * With C = 1 the default map caches data below 0x60000000 (the NVM
+     * window: constants), but keeps 0x60000000-0x7FFFFFFF Normal
+     * Non-cacheable (Table C1-5): the rest of the RAM window (a mailbox,
+     * .uncached, a DMA buffer), the shared regions in SYSRAM0 and every
+     * peripheral (Device at stage 2, Table C1-1). Code in the NVM window
+     * is fetched Write-Through cacheable (Table C1-4).
+     *
+     * No cache maintenance first: EL2 turned this core's caches on at
+     * reset, after invalidating them, and the data cache is write-through,
+     * so no line differs from memory. */
+    ldr     r0, =0x30C7183D
+#else
     /* SCTLR written in full (Cortex-R52 TRM 100026_0104, 4.3.92):
      *   TE      bit 30 = 0  EL1 exceptions enter in A32, the vectors' state
      *   RES1    [29:28], [23:22], [11], [4:3]
@@ -43,13 +93,14 @@ _start:
      *   UWXN, WXN       = 0
      *   nTWE, nTWI      = 1  EL0 WFE/WFI not trapped to EL1
      *   BR      bit 17 = 0  no background region (the MPU is off anyway)
-     *   I, C            = 0  stage 1 Non-cacheable: caches stay off for now
+     *   I, C            = 0  stage 1 Non-cacheable: caches off
      *   SED, ITD        = 0
      *   CP15BEN bit 5  = 1
      *   A       bit 1  = 0  no alignment checks
      *   M       bit 0  = 0  EL1 MPU off: stage 1 is the default memory map
      * This is the value rustvisor's Rust Guests write, with TE cleared. */
     ldr     r0, =0x30C50838
+#endif
     mcr     p15, 0, r0, c1, c0, 0
     isb
 
@@ -79,12 +130,17 @@ _start:
     ldrlo   r3, [r0], #4
     strlo   r3, [r1], #4
     blo     1b
-    ldr     r1, =__bss_start__          /* .bss cleared */
-    ldr     r2, =__bss_end__
+    ldr     r1, =__uncached_start__     /* .uncached cleared */
+    ldr     r2, =__uncached_end__
     mov     r3, #0
 2:  cmp     r1, r2
     strlo   r3, [r1], #4
     blo     2b
+    ldr     r1, =__bss_start__          /* .bss cleared */
+    ldr     r2, =__bss_end__
+3:  cmp     r1, r2
+    strlo   r3, [r1], #4
+    blo     3b
 
     bl      main                        /* starts the scheduler: never returns */
     b       rv_stop

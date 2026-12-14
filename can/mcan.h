@@ -2,10 +2,12 @@
  * FreeRTOS Guest under rustvisor.
  *
  * What it does: CAN FD with bit rate switching, one Rx FIFO (FIFO 0) that
- * accepts every standard frame, one Tx FIFO, and optionally the M_CAN's
- * internal loopback (a frame sent is received by the same controller, the
- * Tx pin held recessive). What it does not do: filters, dedicated Rx/Tx
- * buffers, extended identifiers, the Tx event FIFO, error recovery.
+ * accepts every standard frame, four Tx buffers run as a FIFO or as a
+ * queue, transmitter delay compensation for the data phase on a real bus,
+ * and optionally the M_CAN's internal loopback (a frame sent is received
+ * by the same controller, the Tx pin held recessive). What it does not do:
+ * filters, dedicated Rx/Tx buffers, extended identifiers, the Tx event
+ * FIFO, error recovery.
  *
  * What it never touches: clocks, resets, pins, the GIC. The hypervisor
  * turns the controller's clocks and its protocol clock on when the
@@ -45,6 +47,21 @@ typedef struct
     McanBitTiming_t xNominal;   /* arbitration phase (NBTP) */
     McanBitTiming_t xData;      /* data phase with bit rate switching (DBTP) */
     int xInternalLoopback;      /* nonzero: TEST.LBCK with CCCR.MON */
+    int xTxQueue;               /* nonzero: the Tx buffers are a queue
+                                 * (TXBC.TFQM), which sends the lowest ID
+                                 * waiting first; zero: a FIFO, which sends
+                                 * in the order queued */
+    uint8_t ucTdcOffset;        /* nonzero: transmitter delay compensation
+                                 * on (DBTP.TDC), with the secondary sample
+                                 * point this many CAN clock periods after
+                                 * the measured delay (TDCR.TDCO, 1-127);
+                                 * zero: off, as in internal loopback, where
+                                 * there is no transceiver delay */
+    int xOneShot;               /* nonzero: no automatic retransmission
+                                 * (CCCR.DAR): a frame that loses
+                                 * arbitration or meets an error, a missing
+                                 * acknowledge included, is sent once and
+                                 * dropped; zero: retried until sent */
 } McanConfig_t;
 
 /* A frame: standard identifier, CAN FD, up to 64 data bytes. */
@@ -60,7 +77,7 @@ typedef struct
 #define MCAN_OK               0
 #define MCAN_ERR_TIMEOUT      ( -1 )    /* INIT did not change */
 #define MCAN_ERR_LAYOUT       ( -2 )    /* the sections do not fit the part */
-#define MCAN_ERR_FULL         ( -3 )    /* the Tx FIFO is full */
+#define MCAN_ERR_FULL         ( -3 )    /* the Tx FIFO or queue is full */
 #define MCAN_ERR_EMPTY        ( -4 )    /* the Rx FIFO is empty */
 #define MCAN_ERR_LENGTH       ( -5 )    /* not a CAN FD data length */
 
@@ -75,7 +92,8 @@ int xMcanInit( const McanPort_t * pxPort, const McanConfig_t * pxConfig );
  * loopback) after 11 recessive bits. */
 int xMcanStart( const McanPort_t * pxPort );
 
-/* Queue a frame in the Tx FIFO. */
+/* Queue a frame in the Tx FIFO or queue: at the put index, which is valid
+ * in both modes while TXFQS.TFQF is 0 (RM0496 §57.2.11.3, §57.2.11.4). */
 int xMcanSend( const McanPort_t * pxPort, const McanFrame_t * pxFrame );
 
 /* Take the oldest frame from Rx FIFO 0. */

@@ -155,6 +155,86 @@ Status: board-verified 2026-12-01 with the SDK's board case `guest-rtos-can`:
 all 100 polled and 100 interrupt-driven 64-byte frames came back intact, with
 bit rate switching, no error counts, and CAN_CLK0 read as 40 MHz.
 
+Measured once on the board, with the code not kept (rustvisor
+`docs/16-device-assignment.md` §6.1): at the same bit rates, CAN_CLK0 at
+80 MHz from the PLL instead of 40 MHz from XOSC made no measurable
+difference, from the TXBAR write to the interrupt handler's first
+instruction, 341 µs for a 64-byte frame at 500 kbit/s and 2 Mbit/s. The
+time is the frame on the bus, set by the bit rate. A driver that waits for
+IR.TC must set the buffer's bit in TXBTIE: without it, TC stays 0 even
+though the frame was sent.
+
+## The CAN gateway Guests
+
+`can-gw/` is four Guests from two sources, for rustvisor's `can-gw`
+deployment (`tests/boards/sr6p6-boot`, feature `can-gw`; rustvisor
+`docs/24-freertos-can-gateway-plan.md`, G-CAN):
+
+| slot | core | build | role |
+|---|---|---|---|
+| 0 | C0C0 | `make SLOT=0` | the gateway: owns M_CAN_1 (loopback, as `can/`) |
+| 1 | C0C1 | `make SLOT=1` | Slave 1: doorbell in cluster 0 |
+| 2 | C1C0 | `make SLOT=2` | Slave 2: doorbell across clusters |
+| 3 | C1C1 | `make SLOT=3` | Slave 3: polls every 5 ms |
+
+`make all-slots` builds all four into `build/slot<n>/can-gw-slot<n>.elf`.
+`make SLOT=0 CAN_BUS=wire` builds the gateway for a real bus instead
+(`build/slot0-wire`), for rustvisor's `can-gw-wire` deployment (G-CAN ⑨):
+it sends on M_CAN_2 and receives on M_CAN_3, the pair whose transceivers
+the evaluation board (EVBC8000P rev B) gives transceivers U14 and U15,
+whose bus sides come out on connector P7: wire P7[1] to P7[5] (CAN_H) and
+P7[3] to P7[7] (CAN_L); both nodes are terminated on the board. The
+hypervisor sets their pads; the driver adds transmitter delay compensation
+for the data phase (`McanConfig_t.ucTdcOffset`). Board-verified 2026-12-11
+with the SDK's board case `guest-can-gw-wire`: every self-test's frame
+crossed the wire, M_CAN_2 counted no error, and its transmitter delay
+compensation measured about 100 ns through the transceivers (TDCV 20 with
+TDCO 16).
+Each Slave has one channel to the gateway over two shared regions; it sends
+a frame request, the gateway puts it on the bus only if the identifier's
+bits [10:8] are that Slave's VM, and routes each frame it receives by bits
+[7:4]: 0 back to the sender, 1 to 3 to that Slave, F to the others
+(`cangw.h`). A refused request comes back as a reject. Every Slave frame
+carries the sender's CNTVCT in its last four data bytes, and the receiver
+prints the end-to-end time.
+
+The Guests link rustvisor's `guest-capi` with its `fdx` feature: the IPC
+channel (`rv_ipc_*`), the doorbell (`rv_notify`) and a command line over
+TRACE32 FDX (`rv_fdx_*`), which `rvdbg fdx` and its FDX panel reach by the
+symbol `RUSTVISOR_FDX`. `RUSTVISOR_SDK` names the rustvisor-sdk checkout
+(next to this one by default); the Makefile builds the archive there with
+`cargo xcapi --release --features fdx`. Type `help` to a Guest for its
+commands: the Slaves take `send`, `send-to`, `burst`, `stat` and `fault`
+(`can-mmio` and `shm-ro` make EL2 stop that VM, `bad-db` gets `DENIED`),
+the gateway `stat`, `sub` and `send <can> <id> <hex>`, a debugging aid
+that queues one frame from the gateway itself on the controller named
+(`can2` or `can3` with `CAN_BUS=wire`, `can1` in loopback; not in the
+DMA build): exactly the bytes given, zero-padded to a CAN FD length, FD
+with bit rate switching, no whitelist and no stamp. On the wire the other
+controller acknowledges and receives it, and the gateway routes it by the
+subscription table like any frame off the bus. All four take `auto <n>`, the measured run
+of rustvisor's G-CAN ④ (`t32/debug/can-gw-auto.rvdbg`): each answers
+`ok auto`, stops printing and waits for GO (`0x474F474F`) in mailbox word
+15; then each Slave sends `n` frames to itself, one after the other came
+back, keeps its own echo times in words 11-14, and writes DONE
+(`0x444F4E45`); the gateway writes DONE once `n` frames have come off the
+bus. Each Guest exports `MAILBOX`, the first 64
+bytes of its RAM window; `cangw.h` lists its words.
+
+At start each Slave tests itself once: a frame routed back to itself must
+come back, and one under another VM's identifier must be refused.
+
+Status: board-verified 2026-12-02 with the SDK's board case `guest-can-gw`
+(every self-test, the gateway's counts, no firewall refusal), and by hand
+over FDX: a broadcast from Slave 1 reached Slave 2 through the cross-cluster
+doorbell in 208 µs and Slave 3 polled in 5.0 ms; Slave 1's forged
+identifier was refused; `bad-db` answered `DENIED` on all three; `can-mmio`
+on Slave 3 and `shm-ro` on Slave 2 stopped those VMs while the gateway and
+Slave 1 went on. Under the SDK's four-core ETM/ETR run (G-CAN ④,
+2026-12-02) every Slave's 30 `auto` frames came back, and the three Slaves'
+counters agree with the trace clock to within 0.16 µs, Slave 3's included
+(with the stamp taken just before `rv_ipc_send`).
+
 ## Licence
 
 MIT, like the kernel (`kernel/LICENSE.md`). The files in

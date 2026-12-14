@@ -6,7 +6,17 @@
  * `nvm`, which starts with the image header EL2 checks (rustvisor
  * abi/SPEC.md "Guest image header"); .data, .bss, the FreeRTOS heap (in
  * .bss, heap_4) and the start-up stacks are in `ram`. start.S copies .data
- * and clears .bss.
+ * and clears .uncached and .bss.
+ *
+ * `ram` is two parts. First .uncached: memory that another master reads or
+ * writes behind this core's back, today guest-capi's FDX link (its section
+ * .bss.rustvisor_fdx, which the debugger reads and writes). Then the rest,
+ * [__cached_start__, __cached_end__), which only this core uses. Built with
+ * caches on (RV_GUEST_CACHE, start.S) the second part is the one region the
+ * EL1 MPU makes cacheable; everything else, .uncached and whatever the
+ * Guest's memory.ld leaves outside `ram` (a mailbox, a DMA buffer)
+ * included, keeps the default memory map's Non-cacheable attributes. Both
+ * parts start and end on the MPU's 64-byte granule.
  */
 
 INCLUDE memory.ld
@@ -35,7 +45,17 @@ SECTIONS {
         *(.rodata .rodata.*)
     } > nvm
 
-    .data : ALIGN(8) {
+    /* Memory others reach, never cached: first in `ram`, so that it ends
+     * where the cached part begins. */
+    .uncached (NOLOAD) : ALIGN(64) {
+        __uncached_start__ = .;
+        *(.bss.rustvisor_fdx)
+        . = ALIGN(64);
+        __uncached_end__ = .;
+    } > ram
+
+    .data : ALIGN(64) {
+        __cached_start__ = .;
         __data_start__ = .;
         *(.data .data.*)
         . = ALIGN(8);
@@ -59,9 +79,17 @@ SECTIONS {
     __irq_stack_top__ = __svc_stack_top__ - RV_SVC_STACK_SIZE;
     __stacks_bottom__ = __irq_stack_top__ - RV_IRQ_STACK_SIZE;
 
+    /* The cached part runs to the top of `ram`; the MPU's limit register
+     * holds the start of its last 64-byte granule. */
+    __cached_end__ = ORIGIN(ram) + LENGTH(ram);
+    __cached_limit__ = __cached_end__ - 64;
+
     /DISCARD/ : { *(.ARM.exidx*) *(.comment) }
 
     ASSERT(ADDR(.image_header) == ORIGIN(nvm), "the image header must be first in the NVM window")
     ASSERT(SIZEOF(.image_header) == 16, "the image header is 16 bytes")
     ASSERT(__bss_end__ <= __stacks_bottom__, "the RAM window is too small for .data, .bss and the stacks")
+    ASSERT(ADDR(.uncached) == ORIGIN(ram), ".uncached must be first in ram")
+    ASSERT(__cached_start__ == __uncached_end__, "the cached part must begin where .uncached ends")
+    ASSERT(__cached_start__ % 64 == 0 && __cached_end__ % 64 == 0, "the cached part must be in whole 64-byte granules")
 }

@@ -14,6 +14,7 @@
 #define NBTP      0x01Cu
 #define ECR       0x040u
 #define PSR       0x044u
+#define TDCR      0x048u
 #define IR        0x050u
 #define IE        0x054u
 #define ILS       0x058u
@@ -30,11 +31,13 @@
 #define TXESC     0x0C8u
 #define TXBAR     0x0D0u
 
-/* CCCR. CCE, TEST, MON, FDOE and BRSE are writable only while INIT and
- * CCE are 1; TEST.LBCK only while CCCR.TEST is 1. */
+/* CCCR. CCE, TEST, DAR, MON, FDOE and BRSE are writable only while INIT
+ * and CCE are 1; TEST.LBCK only while CCCR.TEST is 1. DAR [6] disables
+ * automatic retransmission (RM0496 §57.2.3.6). */
 #define CCCR_INIT          ( 1u << 0 )
 #define CCCR_CCE           ( 1u << 1 )
 #define CCCR_MON           ( 1u << 5 )
+#define CCCR_DAR           ( 1u << 6 )
 #define CCCR_TEST          ( 1u << 7 )
 #define CCCR_FDOE          ( 1u << 8 )
 #define CCCR_BRSE          ( 1u << 9 )
@@ -49,6 +52,13 @@
     ( ( ( uint32_t ) ( t ).usPrescaler << 16 ) | ( ( uint32_t ) ( t ).ucSeg1 << 8 ) | \
       ( ( uint32_t ) ( t ).ucSeg2 << 4 ) | ( uint32_t ) ( t ).ucSjw )
 
+/* DBTP.TDC [23]; TDCR: TDCO [14:8], TDCF [6:0] (§57.2.3.3, §57.2.3.14).
+ * TDCF stays 0, which leaves the filter window off (it is on only when
+ * TDCF > TDCO). The secondary sample point is the measured Tx-to-Rx delay
+ * plus TDCO, in CAN clock periods (§57.2.5.4). */
+#define DBTP_TDC           ( 1u << 23 )
+#define TDCR_TDCO( n )     ( ( ( uint32_t ) ( n ) & 0x7Fu ) << 8 )
+
 /* GFC: ANFS [5:4] = 0 stores standard frames no filter matched in Rx FIFO
  * 0; ANFE [3:2] = 2 rejects such extended frames; RRFS, RRFE reject remote
  * frames. With SIDFC.LSS = 0 there are no filters, so every standard data
@@ -56,11 +66,15 @@
 #define GFC_VALUE          ( ( 2u << 2 ) | ( 1u << 1 ) | ( 1u << 0 ) )
 
 /* RXF0S: F0FL [6:0] fill level, F0GI [13:8] get index.
- * TXFQS: TFQPI [20:16] put index, TFQF [21] full. */
+ * TXFQS: TFQPI [20:16] put index, TFQF [21] full; both hold in Tx queue
+ * mode too, where TFGI and TFFL read 0 (§57.2.3.35). */
 #define RXF0S_F0FL( v )    ( ( v ) & 0x7Fu )
 #define RXF0S_F0GI( v )    ( ( ( v ) >> 8 ) & 0x3Fu )
 #define TXFQS_TFQPI( v )   ( ( ( v ) >> 16 ) & 0x1Fu )
 #define TXFQS_TFQF         ( 1u << 21 )
+
+/* TXBC: TFQM [30] 1 Tx queue, TFQS [29:24] its size, TBSA [15:2]. */
+#define TXBC_TFQM          ( 1u << 30 )
 
 #define ILE_EINT0          ( 1u << 0 )
 #define IE_RF0NE           ( 1u << 0 )
@@ -179,12 +193,19 @@ int xMcanInit( const McanPort_t * pxPort, const McanConfig_t * pxConfig )
         ulCccr |= CCCR_TEST | CCCR_MON;
     }
 
+    if( pxConfig->xOneShot )
+    {
+        ulCccr |= CCCR_DAR;
+    }
+
     *prvReg( pxPort, CCCR ) = CCCR_INIT | CCCR_CCE;
     *prvReg( pxPort, CCCR ) = ulCccr;
     *prvReg( pxPort, TEST ) = pxConfig->xInternalLoopback ? TEST_LBCK : 0u;
 
     *prvReg( pxPort, NBTP ) = NBTP_VALUE( pxConfig->xNominal );
-    *prvReg( pxPort, DBTP ) = DBTP_VALUE( pxConfig->xData );
+    *prvReg( pxPort, DBTP ) = DBTP_VALUE( pxConfig->xData ) |
+                              ( pxConfig->ucTdcOffset != 0u ? DBTP_TDC : 0u );
+    *prvReg( pxPort, TDCR ) = TDCR_TDCO( pxConfig->ucTdcOffset );
 
     *prvReg( pxPort, GFC ) = GFC_VALUE;
     *prvReg( pxPort, SIDFC ) = 0u;
@@ -193,8 +214,9 @@ int xMcanInit( const McanPort_t * pxPort, const McanConfig_t * pxConfig )
     *prvReg( pxPort, TXESC ) = DATA_SIZE_64;
     /* RXF0C: blocking mode, no watermark, F0S [22:16], F0SA. */
     *prvReg( pxPort, RXF0C ) = ( RX_FIFO_ELEMENTS << 16 ) | prvRxFifoOffset( pxPort );
-    /* TXBC: FIFO mode, TFQS [29:24], no dedicated buffers, TBSA. */
-    *prvReg( pxPort, TXBC ) = ( TX_FIFO_ELEMENTS << 24 ) | prvTxFifoOffset( pxPort );
+    /* TXBC: FIFO or queue mode, TFQS [29:24], no dedicated buffers, TBSA. */
+    *prvReg( pxPort, TXBC ) = ( pxConfig->xTxQueue ? TXBC_TFQM : 0u ) | ( TX_FIFO_ELEMENTS << 24 ) |
+                              prvTxFifoOffset( pxPort );
 
     *prvReg( pxPort, IE ) = 0u;
     *prvReg( pxPort, ILE ) = 0u;

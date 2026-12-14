@@ -1,0 +1,10 @@
+/* Slot 0 (C0C0): the windows bsp-sr6p6 memory.rs SLOT_WINDOWS gives this
+ * core's Guest, NVM 0x28010000 and RAM 0x60010000. The first 64 bytes of RAM
+ * are the mailbox (cangw.h), so `ram` starts after them; MAILBOX is a
+ * symbol, so that rvdbg finds it by name. */
+MEMORY {
+    nvm (rx) : ORIGIN = 0x28010000, LENGTH = 0x3B0000
+    ram (rw) : ORIGIN = 0x60010000 + 0x40, LENGTH = 0x30000 - 64
+}
+
+MAILBOX = 0x60010000;

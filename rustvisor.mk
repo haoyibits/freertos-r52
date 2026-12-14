@@ -4,7 +4,9 @@
 #   GUEST               the output name: build/$(GUEST).elf
 #   GUEST_SRCS          the Guest's own C sources
 #
-# and includes this file. The Guest's directory holds FreeRTOSConfig.h and
+# and includes this file; `CACHE=on` builds it with the EL1 MPU and both
+# caches on (start.S RV_GUEST_CACHE), `CACHE=off`, the default, with them
+# off. The Guest's directory holds FreeRTOSConfig.h and
 # memory.ld (its NVM and RAM windows); everything else comes from here: the
 # kernel (the kernel/ submodule), the Cortex-R52 port, start.S, the
 # dispatch and tick, and the linker script.
@@ -23,6 +25,11 @@ ifeq ($(origin CC),default)
 CC       := arm-none-eabi-gcc
 endif
 BUILD    ?= build
+CACHE    ?= off
+
+ifeq ($(filter $(CACHE),on off),)
+$(error CACHE must be on or off)
+endif
 
 # Cortex-R52, A32 for the port's assembly, T32 for C. The SR6P6 R52 FPU is
 # single precision with sixteen D registers.
@@ -32,6 +39,9 @@ CFLAGS   += $(ARCH) -mthumb -O2 -g -ffreestanding -ffunction-sections \
 CPPFLAGS += -I. -I$(RVF)/kernel/include -I$(RVF)/portable/GCC/ARM_CR52 \
             -I$(RVF)/rustvisor
 ASFLAGS  += $(ARCH) -marm -g
+ifeq ($(CACHE),on)
+ASFLAGS  += -DRV_GUEST_CACHE
+endif
 LDFLAGS  += $(ARCH) -nostartfiles -L. -L$(RVF)/rustvisor -T sections.ld \
             -Wl,--gc-sections -Wl,--build-id=none
 LDLIBS   += -lc -lgcc
