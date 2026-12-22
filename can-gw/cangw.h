@@ -1,14 +1,20 @@
 /* The four-core CAN gateway (rustvisor docs/archive/can_gateway_plan.md,
  * G-CAN): what the gateway (slot 0, C0C0) and the three Slaves (slots 1-3)
- * share. Everything here is fixed by rustvisor's `can-gw` deployment
- * (tests/boards/sr6p6-boot, deployment.rs, and tests/commands `shared`):
- * the shared regions, the doorbells and their interrupts.
+ * share.
  *
- *   slot  core  VM   role       to the gateway    from the gateway
- *   0     C0C0  VM0  gateway    -                 -
- *   1     C0C1  VM1  Slave 1    SHM_10, DB_10     SHM_01, DB_01 (vIRQ 544)
- *   2     C1C0  VM2  Slave 2    SHM_20, DB_20     SHM_02, DB_02 (vIRQ 546)
- *   3     C1C1  VM3  Slave 3    SHM_30, polled    SHM_03, polled
+ *   slot  core  VM   role       its channel to the gateway
+ *   0     C0C0  VM0  gateway    -
+ *   1     C0C1  VM1  Slave 1    CH_GATEWAY; the gateway's CH_SLAVE( 1 )
+ *   2     C1C0  VM2  Slave 2    CH_GATEWAY; the gateway's CH_SLAVE( 2 )
+ *   3     C1C1  VM3  Slave 3    CH_GATEWAY; the gateway's CH_SLAVE( 3 )
+ *
+ * The hypervisor carries every channel (rustvisor abi/SPEC.md "Channels",
+ * guest-capi's rv_channel_*): it copies a message out of the sender's memory
+ * and into the receiver's ring, and no Guest maps what lies between. So a
+ * Guest here knows a channel's number and the size of its ring and nothing
+ * else. Where the queue is, which interrupt announces a message and whether
+ * there is one is rustvisor's `can-gw` deployment (tests/boards/sr6p6-boot,
+ * queue_table.rs); the hypervisor says so when the ring is attached (channel.h).
  *
  * "VMn" is the plan's name, not the hardware VMID (VMn is VmId n + 1).
  */
@@ -17,36 +23,16 @@
 
 #include <stdint.h>
 
-/* ---- the shared regions (tests/commands `shared`) ---------------------- */
+/* ---- the channels -------------------------------------------------------- */
 
-#define SHM_SIZE        0x400u
-#define SHM_01          0x64000000u     /* VM0 -> VM1 */
-#define SHM_10          0x64000400u     /* VM1 -> VM0 */
-#define SHM_02          0x64000800u     /* VM0 -> VM2 */
-#define SHM_20          0x64000C00u     /* VM2 -> VM0 */
-#define SHM_03          0x64001000u     /* VM0 -> VM3 */
-#define SHM_30          0x64001400u     /* VM3 -> VM0 */
-
-/* Doorbell indices for rv_notify, and the interrupts their readers take. */
-#define DB_01           0u
-#define DB_10           1u
-#define DB_02           2u
-#define DB_20           3u
-#define DB_01_IRQ       544u            /* VM1 on C0C1 */
-#define DB_10_IRQ       545u            /* VM0 on C0C0 */
-#define DB_02_IRQ       546u            /* VM2 on C1C0 */
-#define DB_20_IRQ       547u            /* VM0 on C0C0 */
-#define DB_NONE         0xFFFFFFFFu
-
-/* Every channel's queue, both ways: 8 slots of 20 words (16 + 8 * 20 = 176
- * of a region's 256 words); a slot carries 72 bytes, one CAN FD frame. */
-#define QUEUE_SLOTS     8u
-#define QUEUE_WORDS     20u
+/* A Slave's only channel, and the gateway's with Slave n. */
+#define CH_GATEWAY      0u
+#define CH_SLAVE( n )   ( ( n ) - 1u )
 
 /* ---- one message on a channel: a SocketCAN CAN FD frame (docs/archive/can_gateway_plan.md §3.1) -- */
 
 /* Linux include/uapi/linux/can.h, little-endian. A message is the first
- * 8 + len bytes of the frame: 72 at most, one queue slot. Requests and
+ * 8 + len bytes of the frame: 72 at most, one slot of a ring. Requests and
  * forwarded frames carry an 11-bit identifier; the gateway's refusals are
  * error frames (CAN_ERR_FLAG). */
 #define CAN_EFF_FLAG    0x80000000u
@@ -144,13 +130,14 @@ extern volatile uint32_t MAILBOX[ 16 ];
 #define MB_GW_TX        5       /* frames put on the bus */
 #define MB_GW_RX        6       /* frames taken from Rx FIFO 0 */
 #define MB_GW_DENIED    7       /* requests refused (any reason) */
-#define MB_GW_DELIVERED 8       /* frames written to a Slave's region */
-#define MB_GW_DROPPED   9       /* deliveries lost to a full or closed region */
-#define MB_GW_BUSY      10      /* rings answered BUSY */
+#define MB_GW_DELIVERED 8       /* messages sent to the Slaves */
+#define MB_GW_DROPPED   9       /* messages a Slave's channel did not take: full,
+                                 * not attached, or over the budget */
+#define MB_GW_NOT_TOLD  10      /* sent, but the Slave is told later (channel.h) */
 #define MB_GW_ECR       11      /* the sending M_CAN's ECR, refreshed by stat
                                  * and, with CAN_BUS_WIRE, each time CanRx
                                  * wakes (a frame, or every 10 ms) */
-#define MB_GW_DOORBELLS 12      /* doorbell interrupts taken */
+#define MB_GW_CHANNEL_IRQS 12   /* channel interrupts taken */
 #define MB_GW_CAN_IRQS  13      /* line 0 interrupts taken (CAN_XFER_DMA:
                                  * eDMA_0 done interrupts of channel 17) */
 #define MB_GW_DMA_ES    14      /* CAN_XFER_DMA: eDMA_0 ES at an error */
@@ -163,8 +150,8 @@ extern volatile uint32_t MAILBOX[ 16 ];
 #define MB_SL_RECEIVED  5       /* data frames received */
 #define MB_SL_REJECTS   6       /* error frames received: refusals */
 #define MB_SL_ECHO_TICKS 7      /* the self-test echo's CNTVCT ticks */
-#define MB_SL_BUSY      8       /* rings answered BUSY */
-#define MB_SL_DOORBELLS 9       /* doorbell interrupts taken */
+#define MB_SL_NOT_TOLD  8       /* sent, but the gateway is told later (channel.h) */
+#define MB_SL_CHANNEL_IRQS 9    /* channel interrupts taken */
 #define MB_SL_SELFTEST  10      /* 1 echo back, 2 reject back: 3 is both */
 /* The last `auto` run's: echoes back, and their CNTVCT ticks. */
 #define MB_SL_AUTO_ECHOED 11
@@ -177,7 +164,7 @@ extern volatile uint32_t MAILBOX[ 16 ];
 /* Progress. */
 #define PROGRESS_MAIN       1u
 #define PROGRESS_HVC        2u
-#define PROGRESS_OPEN       3u  /* channels open (gateway: CAN running) */
+#define PROGRESS_OPEN       3u  /* channels attached (gateway: CAN running) */
 #define PROGRESS_SELFTEST   4u  /* Slave: self-test passed */
 
 /* ---- shared helpers (cangw.c) ------------------------------------------ */

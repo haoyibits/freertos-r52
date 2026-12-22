@@ -26,8 +26,8 @@
 #   make all-slots [CACHE=on]  all four
 #   make clean
 #
-# Each links rustvisor's guest-capi with its `fdx` feature (the IPC channel,
-# the doorbell and the FDX command line): RUSTVISOR_SDK is the rustvisor-sdk
+# Each links rustvisor's guest-capi with its `fdx` feature (the channels the
+# hypervisor carries and the FDX command line): RUSTVISOR_SDK is the rustvisor-sdk
 # checkout, next to this repository unless set, and the archive is built
 # there with `cargo xcapi --release --features fdx` on every link (cargo
 # does nothing when it is up to date).
@@ -95,13 +95,18 @@ else
 BUILD := build/$(LAYOUT)$(WIRE)
 endif
 
+# The calls of a channel and the CAN driver come last, next to guest-capi's
+# rv_channel_*: an ETM has four address comparator pairs, and one of them
+# then covers all of this code (rustvisor debug/can_gw_etr_arm.cmm).
+GUEST_SRCS_LAST := channel.c
 ifeq ($(SLOT),0)
-GUEST_SRCS := gateway.c cli.c cangw.c ../can/mcan.c
+GUEST_SRCS := gateway.c cli.c cangw.c
+GUEST_SRCS_LAST += ../can/mcan.c
 else
 GUEST_SRCS := slave.c cli.c cangw.c
 endif
 ifeq ($(CAN_XFER),dma)
-GUEST_SRCS += ../can/mcandma.c
+GUEST_SRCS_LAST += ../can/mcandma.c
 CPPFLAGS   += -DCAN_XFER_DMA
 endif
 

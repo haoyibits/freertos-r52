@@ -65,7 +65,7 @@ In the code:
   The value is set in the deployment.
 - **Hypercalls.** `xRvHvc(function, a1, a2, a3)` issues `hvc #0` as rustvisor
   `abi/SPEC.md` describes. For the IPC channels, link `guest-capi` from the
-  SDK.
+  SDK (`can-gw/channel.c` is an example).
 
 What the deployment must give the Guest's core:
 
@@ -173,9 +173,9 @@ deployment (`tests/boards/sr6p6-boot`, feature `can-gw`; rustvisor
 | slot | core | build | role |
 |---|---|---|---|
 | 0 | C0C0 | `make SLOT=0` | the gateway: owns M_CAN_1 (loopback, as `can/`) |
-| 1 | C0C1 | `make SLOT=1` | Slave 1: doorbell in cluster 0 |
-| 2 | C1C0 | `make SLOT=2` | Slave 2: doorbell across clusters |
-| 3 | C1C1 | `make SLOT=3` | Slave 3: polls every 5 ms |
+| 1 | C0C1 | `make SLOT=1` | Slave 1: told of its frames by an interrupt, from its own cluster |
+| 2 | C1C0 | `make SLOT=2` | Slave 2: the same, across clusters |
+| 3 | C1C1 | `make SLOT=3` | Slave 3: polls for its frames every 5 ms |
 
 `make all-slots` builds all four into `build/slot<n>/can-gw-slot<n>.elf`.
 `make SLOT=0 CAN_BUS=wire` builds the gateway for a real bus instead
@@ -190,15 +190,23 @@ with the SDK's board case `guest-can-gw-wire`: every self-test's frame
 crossed the wire, M_CAN_2 counted no error, and its transmitter delay
 compensation measured about 100 ns through the transceivers (TDCV 20 with
 TDCO 16).
-Each Slave has one channel to the gateway over two shared regions.
-CanTx scans all three channels in rounds, one request per Slave, up to
-eight rounds per wake. The starting Slave rotates. M_CAN still arbitrates
+Each Slave has one channel to the gateway, which the hypervisor carries
+(rustvisor `docs/27-el2-ipc-queue.md`, HVC ABI 0.4): it copies each message
+into a ring in the receiver's own RAM, and no Guest maps the queue. The
+Guests know their channels' numbers (`cangw.h`: a Slave's is 0, the gateway's
+with Slave n is n - 1) and the size of a ring (`channel.h`), and no address
+or interrupt number. When a Guest attaches its ring, the hypervisor says
+which interrupt announces messages; if there is none, the Guest polls. So
+which Slave polls is the deployment's choice, not the image's.
+
+One interrupt tells the gateway of all Slaves' requests. CanTx then takes
+them in rounds, one request per Slave, up to eight rounds per wake. The starting Slave rotates. M_CAN still arbitrates
 by identifier. The sender whitelist and exact subscriptions are in
 `can-gw/cangw.c`. Both the CPU and DMA drivers consume and skip Classical,
 remote and extended frames. Standard FD frames retain BRS and ESI.
 
-The four Guests should be rebuilt together. SocketCAN and the IPC slots
-are unchanged. The demo reserves a payload trailer (`demo_payload.h`) for
+The four Guests should be rebuilt together. A message is a SocketCAN
+`canfd_frame`, as much of it as the data needs. The demo reserves a payload trailer (`demo_payload.h`) for
 timing. Slave `send`, `send-to` and `burst` carry the original bytes, zero
 padding, `CGW`, a length byte and the low 32 bits of CNTVCT. Above 56
 user bytes, up to 64, the data travels raw with CAN FD padding and no
@@ -208,14 +216,15 @@ console traffic, is displayed with its full wire length and no latency
 unless it matches that reserved format. The marker cannot authenticate
 a sender. Use the same payload format for both runs of a timing comparison.
 
-The Guests link rustvisor's `guest-capi` with its `fdx` feature: the IPC
-channel (`rv_ipc_*`), the doorbell (`rv_notify`) and a command line over
+The Guests link rustvisor's `guest-capi` with its `fdx` feature: the
+channels (`rv_channel_*`) and a command line over
 TRACE32 FDX (`rv_fdx_*`), which `rvdbg fdx` and its FDX panel reach by the
 symbol `RUSTVISOR_FDX`. `RUSTVISOR_SDK` names the rustvisor-sdk checkout
 (next to this one by default); the Makefile builds the archive there with
 `cargo xcapi --release --features fdx`. Type `help` to a Guest for its
 commands: the Slaves take `send`, `send-to`, `burst`, `stat` and `fault`
-(`can-mmio` and `shm-ro` make EL2 stop that VM, `bad-db` gets `DENIED`),
+(`can-mmio` and `queue`, a read of the queues' memory, make EL2 stop that
+VM; `bad-ch` sends on a channel the VM does not have and gets `DENIED`),
 the gateway `stat`, `sub` and `send <can> <id> <hex>`, a debugging aid
 that queues one frame from the gateway itself on the controller named
 (`can2` or `can3` with `CAN_BUS=wire`, `can1` in loopback; not in the
@@ -234,7 +243,14 @@ bytes of its RAM window; `cangw.h` lists its words.
 At start each Slave tests itself once: a frame routed back to itself must
 come back, and one under another VM's identifier must be refused.
 
-Status: board-verified 2026-12-02 with the SDK's board case `guest-can-gw`
+Status: with the channels the hypervisor carries, board-verified 2026-12-22
+with the SDK's board cases `guest-can-gw`, `-dma`, `-cache` and `-wire`: every
+self-test passed, no message was dropped, Slaves 1 and 2 were told by
+interrupt and Slave 3 polled. `auto` was run under trace on 2026-12-23
+(rustvisor docs/27-el2-ipc-queue.md §10); the other FDX commands, `fault`
+among them, have not been run by hand since. Before that the Guests used shared memory instead
+(`rv_ipc_*`, `rv_notify`, up to commit c1c0ce1), and what follows was measured
+with that: board-verified 2026-12-02 with the SDK's board case `guest-can-gw`
 (every self-test, the gateway's counts, no firewall refusal), and by hand
 over FDX: a broadcast from Slave 1 reached Slave 2 through the cross-cluster
 doorbell in 208 µs and Slave 3 polled in 5.0 ms; Slave 1's forged

@@ -1,16 +1,14 @@
 /* A Slave of the CAN gateway: slots 1-3 (rustvisor docs/archive/can_gateway_plan.md §2.1, §5).
  *
  * One source for all three; SLOT (1, 2 or 3, from the Makefile) picks the
- * channel and how the Slave learns of a message:
+ * identifiers it sends under. All three use channel CH_GATEWAY, which the
+ * hypervisor carries (channel.h). How a Slave learns of a message is the
+ * deployment's choice, and the Slave is told of it when it attaches its ring:
  *
- *   SLOT 1  C0C1  VM1  rings DB_10, woken by DB_01 (vIRQ 544): an SGI in
+ *   SLOT 1  C0C1  VM1  an interrupt; the hypervisors' notice is an SGI in
  *                      cluster 0
- *   SLOT 2  C1C0  VM2  rings DB_20, woken by DB_02 (vIRQ 546): the IBCM
- *                      across clusters
- *   SLOT 3  C1C1  VM3  rings nothing, polls SHM_03 every POLL_MS
- *
- * The code is otherwise the same: same-cluster and cross-cluster
- * doorbells look alike to a Guest.
+ *   SLOT 2  C1C0  VM2  an interrupt; the notice is the IBCM across clusters
+ *   SLOT 3  C1C1  VM3  no interrupt: it asks every POLL_MS
  *
  * Every message, both ways, is a SocketCAN canfd_frame (cangw.h). At start
  * it tests itself once, recorded in the mailbox: a frame under its echo ID
@@ -32,46 +30,30 @@
 
 #include "FreeRTOS.h"
 #include "task.h"
-#include "semphr.h"
 #include "rustvisor.h"
-#include "rustvisor_guest.h"
 
 #include "cangw.h"
+#include "channel.h"
 #include "demo_payload.h"
 #include "cli.h"
 
 #if ( SLOT == 1 )
     #define CORE        "C0C1"
-    #define TX_REGION   SHM_10
-    #define RX_REGION   SHM_01
-    #define RX_NAME     "SHM_01"
-    #define TX_NAME     "SHM_10"
-    #define RING        DB_10
-    #define RX_IRQ      DB_01_IRQ
-    #define BAD_DB      DB_01   /* the gateway's: VM1 may not ring it */
 #elif ( SLOT == 2 )
     #define CORE        "C1C0"
-    #define TX_REGION   SHM_20
-    #define RX_REGION   SHM_02
-    #define RX_NAME     "SHM_02"
-    #define TX_NAME     "SHM_20"
-    #define RING        DB_20
-    #define RX_IRQ      DB_02_IRQ
-    #define BAD_DB      DB_02
 #elif ( SLOT == 3 )
     #define CORE        "C1C1"
-    #define TX_REGION   SHM_30
-    #define RX_REGION   SHM_03
-    #define RX_NAME     "SHM_03"
-    #define TX_NAME     "SHM_30"
-    #define RING        DB_NONE
-    #define BAD_DB      DB_10   /* VM1's */
 #else
     #error SLOT must be 1, 2 or 3 for a Slave
 #endif
 
 #define VM              SLOT
 #define POLL_MS         5u
+/* For `fault`: a channel number this VM does not have, and where the
+ * deployment puts the queues (rustvisor board-commands `queue`), which no
+ * Guest maps. */
+#define CH_NONE         7u
+#define QUEUE_ADDRESS   0x64000000u
 /* How long the self-test waits for each answer. */
 #define SELFTEST_TICKS  pdMS_TO_TICKS( 1000 )
 /* How long `auto` waits for each echo, and for GO. */
@@ -92,16 +74,13 @@ enum
 /* The self-test's wait: 1 for the echo, 2 for the reject. */
 enum { WAIT_ECHO = 1, WAIT_REJECT = 2 };
 
-static rv_ipc_endpoint xEndpoint;
-static SemaphoreHandle_t xIpcLock;
 static TaskHandle_t xRxTask, xCliTask;
-static volatile uint32_t ulOwed;
 /* Frames this Slave has tried to send: the `seq` it prints. Not in the
- * frame; guest-ipc numbers the messages itself. */
+ * frame; the hypervisor numbers the messages itself. */
 static uint32_t ulSent;
 /* The self-test's and auto's: what they wait for, and the stamp of the last
- * frame sent, set before the frame is published so that an echo that comes
- * back at once is still recognised. */
+ * frame sent, set before it is sent so that an echo that comes back at once
+ * is still recognised. */
 static volatile uint32_t ulWaiting, ulEchoStamp;
 static uint32_t ulFrequency;
 
@@ -112,31 +91,14 @@ static void prvCount( uint32_t ulWord )
 
 /* ---- sending ------------------------------------------------------------ */
 
-static void prvRing( void )
-{
-#if ( SLOT != 3 )
-    if( rv_notify( RING ) == RV_NOTIFY_BUSY )
-    {
-        /* The message is queued; the receive task rings again. */
-        ulOwed = 1;
-        prvCount( MB_SL_BUSY );
-    }
-    else
-    {
-        ulOwed = 0;
-    }
-#endif
-}
-
 /* A timed echo contains a one-byte round number. Stamp immediately before
- * publishing, after taking the endpoint lock. */
+ * sending. Only the CLI task sends. */
 static int32_t prvSend( uint32_t ulId, const uint8_t * pucData, uint32_t ulLength, int xEcho )
 {
     struct canfd_frame xFrame = { .can_id = ulId, .flags = CANFD_FDF | CANFD_BRS };
     int32_t lStatus;
 
     int xTimed = xDemoEncode( &xFrame, pucData, ulLength, xEcho );
-    xSemaphoreTake( xIpcLock, portMAX_DELAY );
     ++ulSent;
     if( xTimed )
     {
@@ -147,13 +109,11 @@ static int32_t prvSend( uint32_t ulId, const uint8_t * pucData, uint32_t ulLengt
             ulEchoStamp = ulStamp;
         }
     }
-    lStatus = rv_ipc_send( &xEndpoint, ( const uint8_t * ) &xFrame, FRAME_HEADER + xFrame.len );
-    xSemaphoreGive( xIpcLock );
+    lStatus = lCangwSend( CH_GATEWAY, &xFrame, &MAILBOX[ MB_SL_NOT_TOLD ] );
 
-    if( lStatus == RV_IPC_OK )
+    if( lStatus == 0 )
     {
         prvCount( MB_SL_SENT );
-        prvRing();
     }
 
     return lStatus;
@@ -161,18 +121,16 @@ static int32_t prvSend( uint32_t ulId, const uint8_t * pucData, uint32_t ulLengt
 
 /* ---- receiving ---------------------------------------------------------- */
 
-#if ( SLOT != 3 )
-static void prvDoorbellInterrupt( uint32_t ulIntId, void * pvContext )
+static void prvChannelInterrupt( uint32_t ulIntId, void * pvContext )
 {
     BaseType_t xWoken = pdFALSE;
 
     ( void ) ulIntId;
     ( void ) pvContext;
-    prvCount( MB_SL_DOORBELLS );
+    prvCount( MB_SL_CHANNEL_IRQS );
     vTaskNotifyGiveFromISR( xRxTask, &xWoken );
     portYIELD_FROM_ISR( xWoken );
 }
-#endif
 
 static void prvTake( const struct canfd_frame * pxFrame, uint32_t ulLength )
 {
@@ -244,43 +202,26 @@ static void prvRxTask( void * pvParameters )
 {
     ( void ) pvParameters;
 
-#if ( SLOT != 3 )
-    if( xRvSetIrqHandler( RX_IRQ, prvDoorbellInterrupt, NULL ) != 0 )
-    {
-        vCangwFail( 0xF0000004u );
-    }
-#endif
+    vCangwAttach( &xCangwRx[ CH_GATEWAY ], CH_GATEWAY, prvChannelInterrupt );
+    MAILBOX[ MB_PROGRESS ] = PROGRESS_OPEN;
 
     for( ; ; )
     {
-#if ( SLOT == 3 )
-        vTaskDelay( pdMS_TO_TICKS( POLL_MS ) );
-#else
-        /* The doorbell, or every 100 ms: the channel connects without one,
-         * and a missed ring must not leave a message unread. */
-        ( void ) ulTaskNotifyTake( pdTRUE, pdMS_TO_TICKS( 100 ) );
+        struct canfd_frame xFrame;
+        uint32_t ulLength;
 
-        if( ulOwed != 0u )
+        if( xCangwRx[ CH_GATEWAY ].ulIrq != 0u )
         {
-            prvRing();
+            ( void ) ulTaskNotifyTake( pdTRUE, portMAX_DELAY );
         }
-#endif
-
-        for( ; ; )
+        else
         {
-            struct canfd_frame xFrame;
-            uint32_t ulLength = 0;
-            int32_t lStatus;
+            vTaskDelay( pdMS_TO_TICKS( POLL_MS ) );
+            ( void ) rv_channel_fetch();
+        }
 
-            xSemaphoreTake( xIpcLock, portMAX_DELAY );
-            lStatus = rv_ipc_recv( &xEndpoint, ( uint8_t * ) &xFrame, sizeof( xFrame ), &ulLength );
-            xSemaphoreGive( xIpcLock );
-
-            if( lStatus != RV_IPC_OK )
-            {
-                break;
-            }
-
+        while( xCangwReceive( &xCangwRx[ CH_GATEWAY ], &xFrame, &ulLength ) )
+        {
             prvTake( &xFrame, ulLength );
         }
     }
@@ -288,7 +229,7 @@ static void prvRxTask( void * pvParameters )
 
 /* ---- the self-test ------------------------------------------------------ */
 
-/* Sends until the channel is up (the gateway may open its end later). */
+/* Sends until the gateway has attached its end. */
 static int32_t prvSendWhenUp( uint32_t ulId )
 {
     static const uint8_t ucHello = 0xFFu;
@@ -298,7 +239,7 @@ static int32_t prvSendWhenUp( uint32_t ulId )
     {
         lStatus = prvSend( ulId, &ucHello, 1, 1 );
 
-        if( lStatus != RV_IPC_NOT_CONNECTED )
+        if( lStatus != RV_CHANNEL_NOT_CONNECTED )
         {
             return lStatus;
         }
@@ -315,7 +256,7 @@ static void prvSelfTest( void )
     ulWaiting = WAIT_ECHO;
     ( void ) ulTaskNotifyTake( pdTRUE, 0 );
 
-    if( prvSendWhenUp( ulCangwIdFor( VM, SLAVE_BIT( VM ) ) ) != RV_IPC_OK )
+    if( prvSendWhenUp( ulCangwIdFor( VM, SLAVE_BIT( VM ) ) ) != 0 )
     {
         MAILBOX[ MB_FAILURE ] = 0x5E000001u;
         return;
@@ -335,7 +276,7 @@ static void prvSelfTest( void )
     static const uint8_t ucNone = 0;
     const uint32_t ulOther = VM % 3u + 1u;
 
-    if( prvSend( ulCangwIdFor( ulOther, SLAVE_BIT( ulOther ) ), &ucNone, 0, 0 ) != RV_IPC_OK )
+    if( prvSend( ulCangwIdFor( ulOther, SLAVE_BIT( ulOther ) ), &ucNone, 0, 0 ) != 0 )
     {
         MAILBOX[ MB_FAILURE ] = 0x5E000003u;
         return;
@@ -381,15 +322,19 @@ static void prvShow( const UiEvent_t * pxEvent )
 
     if( pxEvent->ucKind == EV_RX )
     {
-#if ( SLOT == 3 )
         prvPrefix( &xLine, "RX" );
-        vLineStr( &xLine, "poll <- " RX_NAME );
-#else
-        prvPrefix( &xLine, "RX" );
-        vLineStr( &xLine, "irq=" );
-        vLineDec( &xLine, RX_IRQ );
-        vLineStr( &xLine, " <- " RX_NAME );
-#endif
+
+        if( xCangwRx[ CH_GATEWAY ].ulIrq != 0u )
+        {
+            vLineStr( &xLine, "irq=" );
+            vLineDec( &xLine, xCangwRx[ CH_GATEWAY ].ulIrq );
+        }
+        else
+        {
+            vLineStr( &xLine, "poll" );
+        }
+
+        vLineStr( &xLine, " <- gw" );
         vLineStr( &xLine, pxEvent->ucB ? " from=VM" : " id_owner=VM" );
         vLineDec( &xLine, pxEvent->ucA );
         vLineStr( &xLine, " id=" );
@@ -418,7 +363,7 @@ static void prvShow( const UiEvent_t * pxEvent )
     else if( pxEvent->ucKind == EV_REJECT )
     {
         prvPrefix( &xLine, "ERR" );
-        vLineStr( &xLine, "<- " RX_NAME " error frame: gw refused id=" );
+        vLineStr( &xLine, "<- gw error frame: refused id=" );
         vLineHex( &xLine, pxEvent->ulValue );
         vLineStr( &xLine, " reason=" );
         vLineStr( &xLine, apcReasons[ pxEvent->ucB & 3u ] );
@@ -449,18 +394,13 @@ static void prvReportSend( uint32_t ulId, const uint8_t * pucData, uint32_t ulLe
         vLineStr( &xLine, " raw" );
     }
 
-    if( lStatus == RV_IPC_OK )
+    if( lStatus == 0 )
     {
-#if ( SLOT == 3 )
-        vLineStr( &xLine, " -> " TX_NAME " (polled)" );
-#else
-        vLineStr( &xLine, " -> " TX_NAME " + ring DB" );
-        vLineDec( &xLine, RING );
-#endif
+        vLineStr( &xLine, " -> gw" );
     }
     else
     {
-        vLineStr( &xLine, " not sent: ipc " );
+        vLineStr( &xLine, " not sent: channel " );
         vLineSigned( &xLine, lStatus );
     }
 
@@ -486,7 +426,7 @@ static void prvStat( void )
     static const struct { const char * pcName; uint32_t ulWord; } axWords[] =
     {
         { "sent=", MB_SL_SENT }, { " received=", MB_SL_RECEIVED }, { " rejects=", MB_SL_REJECTS },
-        { " busy=", MB_SL_BUSY }, { " doorbells=", MB_SL_DOORBELLS }, { " selftest=", MB_SL_SELFTEST },
+        { " not_told=", MB_SL_NOT_TOLD }, { " channel_irqs=", MB_SL_CHANNEL_IRQS }, { " selftest=", MB_SL_SELFTEST },
     };
     Line_t xLine = { .n = 0 };
 
@@ -500,10 +440,12 @@ static void prvStat( void )
         vLineDec( &xLine, MAILBOX[ axWords[ i ].ulWord ] );
     }
 
-#if ( SLOT == 3 )
-    vLineStr( &xLine, " poll_ms=" );
-    vLineDec( &xLine, POLL_MS );
-#endif
+    if( xCangwRx[ CH_GATEWAY ].ulIrq == 0u )
+    {
+        vLineStr( &xLine, " poll_ms=" );
+        vLineDec( &xLine, POLL_MS );
+    }
+
     vLineStr( &xLine, " ticks=" );
     vLineDec( &xLine, xTaskGetTickCount() );
     vCliSend( &xLine );
@@ -523,24 +465,25 @@ static void prvFault( const char * pcKind )
         ( void ) *( volatile uint32_t * ) 0x70204000u;
         vCliSay( "error: the read returned (no stage-2 fault)" );
     }
-    else if( strcmp( pcKind, "shm-ro" ) == 0 )
+    else if( strcmp( pcKind, "queue" ) == 0 )
     {
-        vLineStr( &xLine, "writing " RX_NAME ", which this VM only reads..." );
+        vLineStr( &xLine, "reading the queues at 0x64000000, which only the hypervisor maps..." );
         vCliSend( &xLine );
         vTaskDelay( pdMS_TO_TICKS( 20 ) );
-        *( volatile uint32_t * ) ( RX_REGION + SHM_SIZE - 4u ) = 0xBADu;
-        vCliSay( "error: the write returned (no stage-2 fault)" );
+        ( void ) *( volatile uint32_t * ) QUEUE_ADDRESS;
+        vCliSay( "error: the read returned (no stage-2 fault)" );
     }
-    else if( strcmp( pcKind, "bad-db" ) == 0 )
+    else if( strcmp( pcKind, "bad-ch" ) == 0 )
     {
-        int32_t lStatus = rv_notify( BAD_DB );
+        struct canfd_frame xFrame = { .can_id = 0 };
+        int32_t lStatus = lCangwSend( CH_NONE, &xFrame, &MAILBOX[ MB_SL_NOT_TOLD ] );
 
-        vLineStr( &xLine, "rv_notify(" );
-        vLineDec( &xLine, BAD_DB );
-        vLineStr( &xLine, "), a doorbell this VM does not own: " );
-        vLineStr( &xLine, lStatus == RV_NOTIFY_DENIED ? "DENIED" : "unexpected " );
+        vLineStr( &xLine, "sending on channel " );
+        vLineDec( &xLine, CH_NONE );
+        vLineStr( &xLine, ", which this VM does not have: " );
+        vLineStr( &xLine, lStatus == RV_CHANNEL_DENIED ? "DENIED" : "unexpected " );
 
-        if( lStatus != RV_NOTIFY_DENIED )
+        if( lStatus != RV_CHANNEL_DENIED )
         {
             vLineSigned( &xLine, lStatus );
         }
@@ -550,7 +493,7 @@ static void prvFault( const char * pcKind )
     }
     else
     {
-        vCliSay( "usage: fault <can-mmio|shm-ro|bad-db>" );
+        vCliSay( "usage: fault <can-mmio|queue|bad-ch>" );
     }
 }
 
@@ -585,7 +528,7 @@ static void prvAuto( uint32_t ulCount )
         ulWaiting = WAIT_ECHO;
         ( void ) ulTaskNotifyTake( pdTRUE, 0 );
 
-        if( prvSend( ulId, &ucRound, 1, 1 ) != RV_IPC_OK )
+        if( prvSend( ulId, &ucRound, 1, 1 ) != 0 )
         {
             ulWaiting = 0;
             vTaskDelay( 1 );
@@ -641,7 +584,7 @@ static void prvCommand( uint32_t argc, char * argv[] )
     if( strcmp( argv[ 0 ], "help" ) == 0 )
     {
         vCliSay( "slave " CORE ": help | send <id> <hex> | send-to <1|2|3|all|self> <hex> | "
-                 "burst <id> <count> [gap_ms] | stat [clear] | fault <can-mmio|shm-ro|bad-db> | auto <n>" );
+                 "burst <id> <count> [gap_ms] | stat [clear] | fault <can-mmio|queue|bad-ch> | auto <n>" );
     }
     else if( ( strcmp( argv[ 0 ], "send" ) == 0 ) && ( argc == 3u ) && ( xCliNumber( argv[ 1 ], &ulId ) == 0 ) )
     {
@@ -693,7 +636,7 @@ static void prvCommand( uint32_t argc, char * argv[] )
 
             memcpy( aucData, &n, sizeof( aucData ) );
 
-            if( prvSend( ulId, aucData, sizeof( aucData ), 0 ) == RV_IPC_OK )
+            if( prvSend( ulId, aucData, sizeof( aucData ), 0 ) == 0 )
             {
                 ulSent++;
             }
@@ -717,15 +660,15 @@ static void prvCommand( uint32_t argc, char * argv[] )
         vLineDec( &xLine, ulSent );
         vLineStr( &xLine, " not_sent=" );
         vLineDec( &xLine, ulFull );
-        vLineStr( &xLine, " busy=" );
-        vLineDec( &xLine, MAILBOX[ MB_SL_BUSY ] );
+        vLineStr( &xLine, " not_told=" );
+        vLineDec( &xLine, MAILBOX[ MB_SL_NOT_TOLD ] );
         vCliSend( &xLine );
     }
     else if( strcmp( argv[ 0 ], "stat" ) == 0 )
     {
         if( ( argc > 1u ) && ( strcmp( argv[ 1 ], "clear" ) == 0 ) )
         {
-            for( uint32_t w = MB_SL_SENT; w <= MB_SL_DOORBELLS; w++ )
+            for( uint32_t w = MB_SL_SENT; w <= MB_SL_CHANNEL_IRQS; w++ )
             {
                 MAILBOX[ w ] = 0;
             }
@@ -800,19 +743,12 @@ int main( void )
 
     ulFrequency = ulCangwFrequency();
 
-    const rv_ipc_queue xQueue = { .slots = QUEUE_SLOTS, .slot_words = QUEUE_WORDS };
-
     vCliCreateQueue();
-    xIpcLock = xSemaphoreCreateMutex();
 
-    if( ( xIpcLock == NULL ) || ( ulFrequency == 0u ) ||
-        ( rv_ipc_open( &xEndpoint, ( uint32_t * ) TX_REGION, SHM_SIZE, ( const uint32_t * ) RX_REGION,
-                       SHM_SIZE, xQueue, xQueue ) != RV_IPC_OK ) )
+    if( ulFrequency == 0u )
     {
-        vCangwFail( 0x1B000000u | SLOT );
+        vCangwFail( 0xF0000005u );    /* no counter frequency */
     }
-
-    MAILBOX[ MB_PROGRESS ] = PROGRESS_OPEN;
 
     if( ( xTaskCreate( prvRxTask, "SlaveRx", configMINIMAL_STACK_SIZE * 2, NULL, 3, &xRxTask ) != pdPASS ) ||
         ( xTaskCreate( prvCliTask, "FdxCli", configMINIMAL_STACK_SIZE * 2, NULL, tskIDLE_PRIORITY + 1, &xCliTask ) != pdPASS ) )

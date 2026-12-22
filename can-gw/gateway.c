@@ -2,18 +2,18 @@
  *
  * VM0 owns M_CAN_1, in internal loopback (500 kbit/s, 2 Mbit/s data phase
  * with bit rate switching, CAN_CLK0 40 MHz, as freertos-r52 can/), and a
- * channel to each Slave: SHM_0n out, SHM_n0 in (cangw.h). Two tasks move
- * the frames:
+ * channel to each Slave, which the hypervisor carries (cangw.h, channel.h).
+ * Two tasks move the frames:
  *
- *   CanTx   woken by DB_10 or DB_20 (Slaves 1 and 2 ring after writing) and
- *           every tick (Slave 3 rings nothing): takes each request, a
+ *   CanTx   woken by the interrupt that announces requests, one for all three
+ *           Slaves: takes each request from the Slaves' rings, a
  *           SocketCAN canfd_frame, checks its form and that the whitelist
  *           gives its ID to the VM of the channel it came on (the frame
  *           names no sender), and queues it in M_CAN_1's Tx queue, or
  *           answers an error frame (docs/archive/can_gateway_plan.md §3.2);
  *   CanRx   woken by M_CAN_1's line 0 (SPI 176): takes each frame from Rx
- *           FIFO 0 and writes it unchanged to the Slaves subscribed to its
- *           ID, then rings the doorbell of Slaves 1 and 2.
+ *           FIFO 0 and sends it unchanged to the Slaves subscribed to its
+ *           ID.
  *
  * Both tables are constants (cangw.c). M_CAN_1 runs its Tx buffers as a
  * queue, so of the frames waiting it sends the lowest ID first, as the bus
@@ -48,9 +48,9 @@
  * every 10 ms, what M_CAN_2 receives (it has no interrupt in the
  * deployment), and routes both by the subscription table. Not in the DMA
  * build, whose Tx queue is fed by eDMA.
- * The Slaves' channels are touched by both CAN tasks, so each call on an
- * endpoint holds xIpcLock; a Tx queue is filled by CanTx and by `send`, so
- * each send holds xSendLock.
+ * Both CAN tasks send to the Slaves; a send is one hypercall and needs no
+ * lock. Only CanTx receives. A Tx queue is filled by CanTx and by `send`, so
+ * each of those holds xSendLock.
  */
 #include <stdint.h>
 #include <string.h>
@@ -59,9 +59,9 @@
 #include "task.h"
 #include "semphr.h"
 #include "rustvisor.h"
-#include "rustvisor_guest.h"
 
 #include "cangw.h"
+#include "channel.h"
 #include "demo_payload.h"
 #include "cli.h"
 #include "mcan.h"
@@ -222,23 +222,7 @@ static const McanConfig_t xConfig =
 #endif
 };
 
-/* Slave n (1-3): its channel, the region it reads and the doorbell that
- * wakes it. */
-static const struct
-{
-    uintptr_t uxOut;    /* SHM_0n: this Guest writes, Slave n reads */
-    uintptr_t uxIn;     /* SHM_n0 */
-    uint32_t ulDoorbell;
-    const char * pcIn;
-} xSlaves[ SLAVES ] =
-{
-    { SHM_01, SHM_10, DB_01,   "SHM_10" },
-    { SHM_02, SHM_20, DB_02,   "SHM_20" },
-    { SHM_03, SHM_30, DB_NONE, "SHM_30" },
-};
-
-static rv_ipc_endpoint xEndpoints[ SLAVES ];
-static SemaphoreHandle_t xIpcLock;
+_Static_assert( CHANNELS == SLAVES, "one channel with each Slave" );
 /* Held across one attempt to queue a frame: CanTx and `send` share
  * M_CAN_2's (or M_CAN_1's) Tx queue, and a send reads the put index and
  * then writes TXBAR. */
@@ -249,8 +233,6 @@ static uint32_t ulConsoleSent;
  * The CLI resets the counter before announcing readiness. */
 static volatile uint32_t ulAutoRx;
 static TaskHandle_t xTxTask, xRxTask;
-/* A ring of Slave n's doorbell answered BUSY: rung again by CanTx. */
-static volatile uint32_t aulOwed[ SLAVES ];
 
 /* ---- counters ----------------------------------------------------------- */
 
@@ -261,46 +243,23 @@ static void prvCount( uint32_t ulWord )
 
 /* ---- the Slaves' channels ---------------------------------------------- */
 
-static void prvRing( uint32_t ulSlave )
-{
-    uint32_t ulDoorbell = xSlaves[ ulSlave - 1u ].ulDoorbell;
-
-    if( ulDoorbell == DB_NONE )
-    {
-        return;
-    }
-
-    if( rv_notify( ulDoorbell ) == RV_NOTIFY_BUSY )
-    {
-        /* The message is in the queue; CanTx rings again (docs/archive/can_gateway_plan.md §3.2). */
-        aulOwed[ ulSlave - 1u ] = 1;
-        prvCount( MB_GW_BUSY );
-    }
-    else
-    {
-        aulOwed[ ulSlave - 1u ] = 0;
-    }
-}
-
-/* Writes `pxFrame` to Slave n's region and rings it. Returns 1 if written. */
+/* Sends `pxFrame` to Slave n. Returns 1 if its channel took it. */
 static int prvDeliver( uint32_t ulSlave, const struct canfd_frame * pxFrame )
 {
-    int32_t lStatus;
+    int32_t lStatus = lCangwSend( CH_SLAVE( ulSlave ), pxFrame, &MAILBOX[ MB_GW_NOT_TOLD ] );
 
-    xSemaphoreTake( xIpcLock, portMAX_DELAY );
-    lStatus = rv_ipc_send( &xEndpoints[ ulSlave - 1u ], ( const uint8_t * ) pxFrame, FRAME_HEADER + pxFrame->len );
-    xSemaphoreGive( xIpcLock );
+    /* Both CAN tasks count here, and one can preempt the other. */
+    taskENTER_CRITICAL();
+    prvCount( ( lStatus == 0 ) ? MB_GW_DELIVERED : MB_GW_DROPPED );
+    taskEXIT_CRITICAL();
 
-    if( lStatus != RV_IPC_OK )
+    if( lStatus != 0 )
     {
-        /* Full (the Slave is not reading: stopped, or slow) or not
-         * connected: dropped, never waited for (IPC-7). */
-        prvCount( MB_GW_DROPPED );
+        /* Full (the Slave is not reading: stopped, or slow), not attached, or
+         * over the budget: dropped, never waited for (IPC-7). */
         return 0;
     }
 
-    prvCount( MB_GW_DELIVERED );
-    prvRing( ulSlave );
     return 1;
 }
 
@@ -392,13 +351,13 @@ static void prvRequest( uint32_t ulSlave, const struct canfd_frame * pxRequest, 
     vCliPost( &xEvent );
 }
 
-static void prvDoorbellInterrupt( uint32_t ulIntId, void * pvContext )
+static void prvChannelInterrupt( uint32_t ulIntId, void * pvContext )
 {
     BaseType_t xWoken = pdFALSE;
 
     ( void ) ulIntId;
     ( void ) pvContext;
-    prvCount( MB_GW_DOORBELLS );
+    prvCount( MB_GW_CHANNEL_IRQS );
     vTaskNotifyGiveFromISR( xTxTask, &xWoken );
     portYIELD_FROM_ISR( xWoken );
 }
@@ -494,28 +453,22 @@ static void prvSetup( void )
     }
 #endif
 
-    const rv_ipc_queue xQueue = { .slots = QUEUE_SLOTS, .slot_words = QUEUE_WORDS };
-
-    for( uint32_t i = 0; i < SLAVES; i++ )
-    {
-        if( rv_ipc_open( &xEndpoints[ i ], ( uint32_t * ) xSlaves[ i ].uxOut, SHM_SIZE,
-                         ( const uint32_t * ) xSlaves[ i ].uxIn, SHM_SIZE, xQueue, xQueue ) != RV_IPC_OK )
-        {
-            vCangwFail( 0x1B000000u | i );
-        }
-    }
-
     if( ( xTaskCreate( prvRxTask, "CanRx", configMINIMAL_STACK_SIZE * 2, NULL, 4, &xRxTask ) != pdPASS ) ||
 #ifdef CAN_XFER_DMA
         ( xRvSetIrqHandler( EDMA0_DONE_16_23_INTID, prvDmaDoneInterrupt, NULL ) != 0 ) ||
-        ( xRvSetIrqHandler( EDMA0_ERROR_INTID, prvDmaErrorInterrupt, NULL ) != 0 ) ||
+        ( xRvSetIrqHandler( EDMA0_ERROR_INTID, prvDmaErrorInterrupt, NULL ) != 0 )
 #else
-        ( xRvSetIrqHandler( CAN_RX_LINE0_INTID, prvCanInterrupt, NULL ) != 0 ) ||
+        ( xRvSetIrqHandler( CAN_RX_LINE0_INTID, prvCanInterrupt, NULL ) != 0 )
 #endif
-        ( xRvSetIrqHandler( DB_10_IRQ, prvDoorbellInterrupt, NULL ) != 0 ) ||
-        ( xRvSetIrqHandler( DB_20_IRQ, prvDoorbellInterrupt, NULL ) != 0 ) )
+        )
     {
         vCangwFail( 0xF0000004u );
+    }
+
+    /* Last: from here on the Slaves can send. */
+    for( uint32_t n = 1; n <= SLAVES; n++ )
+    {
+        vCangwAttach( &xCangwRx[ CH_SLAVE( n ) ], CH_SLAVE( n ), prvChannelInterrupt );
     }
 
 #ifndef CAN_XFER_DMA
@@ -532,23 +485,33 @@ static void prvTxTask( void * pvParameters )
     prvSetup();
 
     uint32_t ulFirst = 0;
+    int xPolls = 0, xMore = 0;
+
+    for( uint32_t i = 0; i < SLAVES; i++ )
+    {
+        xPolls |= xCangwRx[ i ].ulIrq == 0u;
+    }
+
     for( ; ; )
     {
-        /* A doorbell or the next tick. Take one request per Slave per
-         * round, at most one queue depth per wake. A producer can refill
-         * its slots while we run. Never wait for its queue to empty. */
-        ( void ) ulTaskNotifyTake( pdTRUE, 1 );
-        for( uint32_t i = 0; i < SLAVES; i++ )
+        /* The interrupt that announces requests. The next tick instead when
+         * the last wake left some, or when the deployment has a channel
+         * without an interrupt. */
+        ( void ) ulTaskNotifyTake( pdTRUE, ( xPolls || xMore ) ? 1 : portMAX_DELAY );
+
+        if( xPolls )
         {
-            if( aulOwed[ i ] != 0u )
-            {
-                prvRing( i + 1u );
-            }
+            ( void ) rv_channel_fetch();
         }
 
-        for( uint32_t round = 0; round < QUEUE_SLOTS; round++ )
+        /* One request per Slave per round, at most one ring per wake: a
+         * Slave can send more while this runs. Never wait for its queue to
+         * empty. */
+        xMore = 1;
+
+        for( uint32_t round = 0; ( round < RING_SLOTS ) && xMore; round++ )
         {
-            int xProgress = 0;
+            xMore = 0;
 
             for( uint32_t n = 0; n < SLAVES; n++ )
             {
@@ -557,23 +520,14 @@ static void prvTxTask( void * pvParameters )
                 struct canfd_frame xRequest = { .can_id = 0 };
                 uint32_t ulLength = 0;
 
-                xSemaphoreTake( xIpcLock, portMAX_DELAY );
-                int32_t lStatus = rv_ipc_recv( &xEndpoints[ i ], ( uint8_t * ) &xRequest,
-                                               sizeof( xRequest ), &ulLength );
-                xSemaphoreGive( xIpcLock );
-
-                if( lStatus == RV_IPC_OK )
+                if( xCangwReceive( &xCangwRx[ i ], &xRequest, &ulLength ) )
                 {
-                    xProgress = 1;
+                    xMore = 1;
                     prvRequest( i + 1u, &xRequest, ulLength );
                 }
             }
-
-            if( !xProgress )
-            {
-                break;
-            }
         }
+
         ulFirst = ( ulFirst + 1u ) % SLAVES;
     }
 }
@@ -700,7 +654,8 @@ static void prvShow( const UiEvent_t * pxEvent )
     {
         case EV_GW_TX:
             vLineStr( &xLine, "[GW-TX C0C0/VM0] <- " );
-            vLineStr( &xLine, xSlaves[ pxEvent->ucA - 1u ].pcIn );
+            vLineStr( &xLine, "ch" );
+            vLineDec( &xLine, CH_SLAVE( pxEvent->ucA ) );
             vLineStr( &xLine, "(VM" );
             vLineDec( &xLine, pxEvent->ucA );
             vLineStr( &xLine, ") ACL=OK id=" );
@@ -758,7 +713,8 @@ static void prvShow( const UiEvent_t * pxEvent )
 
         case EV_GW_DENY:
             vLineStr( &xLine, "[GW-DENY C0C0/VM0] <- " );
-            vLineStr( &xLine, xSlaves[ pxEvent->ucA - 1u ].pcIn );
+            vLineStr( &xLine, "ch" );
+            vLineDec( &xLine, CH_SLAVE( pxEvent->ucA ) );
             vLineStr( &xLine, "(VM" );
             vLineDec( &xLine, pxEvent->ucA );
             vLineStr( &xLine, ") DENIED id=" );
@@ -800,8 +756,8 @@ static void prvStat( void )
     static const struct { const char * pcName; uint32_t ulWord; } axWords[] =
     {
         { "tx=", MB_GW_TX }, { " rx=", MB_GW_RX }, { " delivered=", MB_GW_DELIVERED },
-        { " denied=", MB_GW_DENIED }, { " dropped=", MB_GW_DROPPED }, { " busy=", MB_GW_BUSY },
-        { " doorbells=", MB_GW_DOORBELLS }, { " can_irqs=", MB_GW_CAN_IRQS },
+        { " denied=", MB_GW_DENIED }, { " dropped=", MB_GW_DROPPED }, { " not_told=", MB_GW_NOT_TOLD },
+        { " channel_irqs=", MB_GW_CHANNEL_IRQS }, { " can_irqs=", MB_GW_CAN_IRQS },
     };
     Line_t xLine = { .n = 0 };
 
@@ -826,7 +782,7 @@ static void prvStat( void )
 #endif
     vLineStr( &xLine, " console_sent=" );
     vLineDec( &xLine, ulConsoleSent );
-    vLineStr( &xLine, " poll_ms=1 ticks=" );
+    vLineStr( &xLine, " ticks=" );
     vLineDec( &xLine, xTaskGetTickCount() );
     vCliSend( &xLine );
 }
@@ -1073,10 +1029,9 @@ int main( void )
     MAILBOX[ MB_PROGRESS ] = PROGRESS_HVC;
 
     vCliCreateQueue();
-    xIpcLock = xSemaphoreCreateMutex();
     xSendLock = xSemaphoreCreateMutex();
 
-    if( ( xIpcLock == NULL ) || ( xSendLock == NULL ) ||
+    if( ( xSendLock == NULL ) ||
         ( xTaskCreate( prvTxTask, "CanTx", configMINIMAL_STACK_SIZE * 2, NULL, 3, &xTxTask ) != pdPASS ) ||
         ( xTaskCreate( prvCliTask, "FdxCli", configMINIMAL_STACK_SIZE * 2, NULL, tskIDLE_PRIORITY + 1, NULL ) != pdPASS ) )
     {

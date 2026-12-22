@@ -3,6 +3,8 @@
 #   FREERTOS_R52        this repository (absolute, or relative to the Guest)
 #   GUEST               the output name: build/$(GUEST).elf
 #   GUEST_SRCS          the Guest's own C sources
+#   GUEST_SRCS_LAST     more of them, linked in this order after everything
+#                       but the libraries (optional)
 #
 # and includes this file; `CACHE=on` builds it with the EL1 MPU and both
 # caches on (start.S RV_GUEST_CACHE), `CACHE=off`, the default, with them
@@ -19,6 +21,9 @@ $(error set GUEST to the Guest's name)
 endif
 
 RVF      := $(FREERTOS_R52)
+# The Guest's Makefile and this file: the image is linked again when either
+# changes, since they fix the objects' order.
+MAKEFILES_READ := $(MAKEFILE_LIST)
 # make's built-in CC is the host compiler; take the Arm one unless the
 # Guest or the command line names another.
 ifeq ($(origin CC),default)
@@ -51,14 +56,16 @@ KERNEL_SRCS := $(addprefix $(RVF)/kernel/, tasks.c list.c queue.c timers.c \
 PORT_SRCS   := $(RVF)/portable/GCC/ARM_CR52/port.c $(RVF)/rustvisor/rustvisor.c
 PORT_ASM    := $(RVF)/portable/GCC/ARM_CR52/portASM.S $(RVF)/rustvisor/start.S
 
-ALL_C    := $(GUEST_SRCS) $(KERNEL_SRCS) $(PORT_SRCS)
-OBJS     := $(patsubst %.c,$(BUILD)/obj/%.o,$(notdir $(ALL_C))) \
-            $(patsubst %.S,$(BUILD)/obj/%.o,$(notdir $(PORT_ASM)))
+FIRST_C  := $(GUEST_SRCS) $(KERNEL_SRCS) $(PORT_SRCS)
+ALL_C    := $(FIRST_C) $(GUEST_SRCS_LAST)
+OBJS     := $(patsubst %.c,$(BUILD)/obj/%.o,$(notdir $(FIRST_C))) \
+            $(patsubst %.S,$(BUILD)/obj/%.o,$(notdir $(PORT_ASM))) \
+            $(patsubst %.c,$(BUILD)/obj/%.o,$(notdir $(GUEST_SRCS_LAST)))
 
 vpath %.c $(sort $(dir $(ALL_C)))
 vpath %.S $(sort $(dir $(PORT_ASM)))
 
-$(BUILD)/$(GUEST).elf: $(OBJS) memory.ld $(RVF)/rustvisor/sections.ld
+$(BUILD)/$(GUEST).elf: $(OBJS) memory.ld $(RVF)/rustvisor/sections.ld $(MAKEFILES_READ)
 	$(CC) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
 
 $(BUILD)/obj/%.o: %.c FreeRTOSConfig.h | $(BUILD)/obj

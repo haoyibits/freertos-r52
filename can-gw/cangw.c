@@ -1,5 +1,5 @@
 /* What the gateway and the Slaves share: the deployment's two tables,
- * failure, the counter, CAN FD lengths and the FreeRTOS hooks. */
+ * failure, the counter and the FreeRTOS hooks. */
 #include <stdint.h>
 
 #include "FreeRTOS.h"
@@ -10,8 +10,7 @@
 
 /* ---- the deployment's tables (docs/archive/can_gateway_plan.md §3.2) ------------------------------
  *
- * Fixed when the deployment is written, like the shared regions and the
- * doorbells: the gateway only looks them up and never reads meaning into an
+ * Fixed when the deployment is written: the gateway only looks them up and never reads meaning into an
  * ID's bits. The demo's IDs keep their old shape, 0xVT1 for a frame VM V
  * sends to T (0 itself, F every other Slave), but only as rows here. */
 
