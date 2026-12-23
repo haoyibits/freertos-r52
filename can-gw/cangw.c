@@ -80,13 +80,48 @@ uint32_t ulCangwIdFor( uint32_t ulVm, uint32_t ulSlaves )
     return 0xFFFFFFFFu;
 }
 
-/* ---- failure, time and lengths ------------------------------------------- */
+/* ---- failure, progress and time ------------------------------------------ */
+
+/* In place of start.S's, which waits forever: ends the run with a stage-2
+ * fault, which the hypervisor answers with a restart of the VM. 0x60000000 is
+ * the hypervisor's RAM, which it maps for no Guest. Reached from vCangwFail
+ * and from every EL1 exception the port does not handle, in A32 state and in
+ * any mode, perhaps without a usable stack: hence A32, and no stack. */
+__attribute__( ( naked, noreturn, target( "arm" ) ) ) void rv_stop( void )
+{
+    __asm volatile (
+        "cpsid  aif                 \n"
+        "movw   r12, #0x0000        \n"
+        "movt   r12, #0x6000        \n"
+        "1: ldr r12, [r12]          \n"
+        "b      1b                  \n" );
+}
 
 void vCangwFail( uint32_t ulCode )
 {
     MAILBOX[ MB_FAILURE ] = ulCode;
     __asm volatile ( "dsb" ::: "memory" );
     rv_stop();
+}
+
+void vCangwProgress( uint32_t ulStep )
+{
+    taskENTER_CRITICAL();
+    MAILBOX[ MB_PROGRESS ] = ( MAILBOX[ MB_PROGRESS ] & ~0xFFu ) | ulStep;
+    taskEXIT_CRITICAL();
+}
+
+/* At most 255 restarts fit; the deployment allows three. */
+void vCangwPeerRestarted( uint32_t ulChannel )
+{
+    taskENTER_CRITICAL();
+    MAILBOX[ MB_PROGRESS ] = MAILBOX[ MB_PROGRESS ] + ( 0x100u << ( 8u * ulChannel ) );
+    taskEXIT_CRITICAL();
+}
+
+uint32_t ulCangwPeerRestarts( uint32_t ulChannel )
+{
+    return ( MAILBOX[ MB_PROGRESS ] >> ( 8u * ( ulChannel + 1u ) ) ) & 0xFFu;
 }
 
 uint64_t ullCangwNow( void )
@@ -105,7 +140,7 @@ uint32_t ulCangwFrequency( void )
     return ulValue;
 }
 
-/* ---- FreeRTOS hooks: record and stop ------------------------------------ */
+/* ---- FreeRTOS hooks: record and end the run ------------------------------------ */
 
 void vAssertCalled( const char * pcFile, unsigned long ulLine )
 {

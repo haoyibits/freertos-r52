@@ -25,8 +25,8 @@
  * frame of Rx FIFO 0 to the DMA buffer, and CanRx is woken by eDMA_0's done
  * line of channels 16-23 (SPI 38) instead of line 0. The buffer is the
  * deployment's, the top 4 KiB of this Guest's RAM window, which its
- * memory.ld (ld/slot0-dma) leaves out; eDMA_0's error line (SPI 35) stops
- * the Guest with ES in MB_GW_DMA_ES.
+ * memory.ld (ld/slot0-dma) leaves out; eDMA_0's error line (SPI 35) ends
+ * the run with ES in MB_GW_DMA_ES.
  *
  * Built with CAN_BUS=wire (CAN_BUS_WIRE, the `can-gw-wire` deployment, G-CAN
  * ⑨), the frames cross a real bus instead of M_CAN_1's internal loopback:
@@ -38,7 +38,8 @@
  *
  * A third, lowest-priority task owns the FDX link (cli.c): it prints what
  * the other two post and answers `help`, `stat`, `stat clear`, `sub` (the
- * two tables), `auto <n>`, G-CAN ④'s measured run: quiet, it waits for GO in the start
+ * two tables), `fault <queue|undef>`, which ends the run so that the VM restarts,
+ * `auto <n>`, G-CAN ④'s measured run: quiet, it waits for GO in the start
  * word (MB_GO) and writes DONE once `n` auto echoes have come off the bus,
  * and `send <can> <id> <hex>`, a debugging aid: the gateway itself queues
  * one frame on the controller named (`can2` or `can3` with CAN_BUS=wire,
@@ -76,6 +77,9 @@
 #define EDMA0_ERROR_INTID   35u
 #define EDMA0_DONE_16_23_INTID 38u
 #define SLAVES              3u
+/* For `fault`: where the deployment puts the queues (rustvisor board-commands
+ * `queue`), which no Guest maps. */
+#define QUEUE_ADDRESS       0x64000000u
 /* How long a request waits for room in the Tx queue (four frames). */
 #define TX_WAIT_TICKS       pdMS_TO_TICKS( 5 )
 /* How long `auto` waits for GO, and then for its frames. */
@@ -255,8 +259,9 @@ static int prvDeliver( uint32_t ulSlave, const struct canfd_frame * pxFrame )
 
     if( lStatus != 0 )
     {
-        /* Full (the Slave is not reading: stopped, or slow), not attached, or
-         * over the budget: dropped, never waited for (IPC-7). */
+        /* Full (the Slave is not reading: stopped, or slow), not attached
+         * (its VM is restarting), or over the budget: dropped, never waited for
+         * (IPC-7). */
         return 0;
     }
 
@@ -474,7 +479,7 @@ static void prvSetup( void )
 #ifndef CAN_XFER_DMA
     vMcanEnableRxInterrupt( &xCanRx );
 #endif
-    MAILBOX[ MB_PROGRESS ] = PROGRESS_OPEN;
+    vCangwProgress( PROGRESS_OPEN );
     __asm volatile ( "dsb" ::: "memory" );
     MAILBOX[ MB_MAGIC ] = MAGIC | 0u;
 }
@@ -782,6 +787,14 @@ static void prvStat( void )
 #endif
     vLineStr( &xLine, " console_sent=" );
     vLineDec( &xLine, ulConsoleSent );
+    vLineStr( &xLine, " restarts=" );    /* seen of VM1/VM2/VM3 */
+
+    for( uint32_t n = 1; n <= SLAVES; n++ )
+    {
+        vLineStr( &xLine, n == 1u ? "" : "/" );
+        vLineDec( &xLine, ulCangwPeerRestarts( CH_SLAVE( n ) ) );
+    }
+
     vLineStr( &xLine, " ticks=" );
     vLineDec( &xLine, xTaskGetTickCount() );
     vCliSend( &xLine );
@@ -959,13 +972,36 @@ static void prvAuto( uint32_t ulCount )
     vCliSend( &xLine );
 }
 
+/* `fault`: ends this run; the VM restarts, with its controller reset. */
+static void prvFault( const char * pcKind )
+{
+    Line_t xLine = { .n = 0 };
+
+    vLineStr( &xLine, "[FAULT C0C0/VM0] " );
+
+    if( strcmp( pcKind, "queue" ) == 0 )
+    {
+        vLineStr( &xLine, "reading the queues at 0x64000000, which only the hypervisor maps..." );
+        vCliFaultRead( &xLine, QUEUE_ADDRESS );
+    }
+    else if( strcmp( pcKind, "undef" ) == 0 )
+    {
+        vLineStr( &xLine, "executing an undefined instruction..." );
+        vCliFaultUndefined( &xLine );
+    }
+    else
+    {
+        vCliSay( "usage: fault <queue|undef>" );
+    }
+}
+
 static void prvCommand( uint32_t argc, char * argv[] )
 {
     uint32_t ulCount;
 
     if( strcmp( argv[ 0 ], "help" ) == 0 )
     {
-        vCliSay( "gateway C0C0/VM0: help | stat [clear] | sub | auto <n> | send <" CONSOLE_PORTS_HELP "> <id> <hex>" );
+        vCliSay( "gateway C0C0/VM0: help | stat [clear] | sub | fault <queue|undef> | auto <n> | send <" CONSOLE_PORTS_HELP "> <id> <hex>" );
     }
     else if( strcmp( argv[ 0 ], "stat" ) == 0 )
     {
@@ -986,6 +1022,10 @@ static void prvCommand( uint32_t argc, char * argv[] )
     else if( ( strcmp( argv[ 0 ], "sub" ) == 0 ) && ( argc == 1u ) )
     {
         prvSub();
+    }
+    else if( ( strcmp( argv[ 0 ], "fault" ) == 0 ) && ( argc == 2u ) )
+    {
+        prvFault( argv[ 1 ] );
     }
     else if( ( strcmp( argv[ 0 ], "auto" ) == 0 ) && ( argc == 2u ) &&
              ( xCliNumber( argv[ 1 ], &ulCount ) == 0 ) && ( ulCount >= 1u ) )

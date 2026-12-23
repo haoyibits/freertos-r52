@@ -194,6 +194,26 @@ uint32_t ulCliPoll( CliHandler_t pxHandler )
     }
 }
 
+/* Sends the line and lets it reach the debugger: a restart clears the link. */
+static void prvLastWords( Line_t * pxLine )
+{
+    vCliSend( pxLine );
+    vTaskDelay( pdMS_TO_TICKS( 20 ) );
+}
+
+void vCliFaultRead( Line_t * pxLine, uint32_t ulAddress )
+{
+    prvLastWords( pxLine );
+    ( void ) *( volatile uint32_t * ) ulAddress;
+    vCliSay( "error: the read returned (no stage-2 fault)" );
+}
+
+void vCliFaultUndefined( Line_t * pxLine )
+{
+    prvLastWords( pxLine );
+    __asm volatile ( "udf #0" );
+}
+
 static int prvHexDigit( char c )
 {
     if( ( c >= '0' ) && ( c <= '9' ) )

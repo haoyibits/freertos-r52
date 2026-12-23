@@ -147,7 +147,9 @@ _start:
     .ltorg
 
 /* The EL1 vector table: SVC and IRQ go to the port; every other exception
- * stops in rv_stop with r0 = the vector's offset, where a debugger sees it. */
+ * goes to rv_stop with r0 = the vector's offset. rv_stop waits forever, where
+ * a debugger sees it; it is weak, so that a Guest whose VM the deployment
+ * restarts may end its run there instead (can-gw/cangw.c). */
     .section .text.vectors, "ax"
     .balign 32
     .globl  rv_vectors
@@ -175,7 +177,7 @@ rv_vector_unused: mov r0, #0x14
 rv_vector_fiq:    mov r0, #0x1C
                   b   rv_stop
 
-    .globl  rv_stop
+    .weak   rv_stop
     .type   rv_stop, %function
 rv_stop:
     cpsid   aif

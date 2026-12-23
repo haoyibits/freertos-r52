@@ -14,7 +14,8 @@
  * it tests itself once, recorded in the mailbox: a frame under its echo ID
  * must come back, and a frame under another VM's echo ID must be refused
  * by the gateway with an error frame. Both IDs come from the deployment's
- * subscription table, as `send-to`'s do (cangw.c). Then the command line
+ * subscription table, as `send-to`'s do (cangw.c). A test that fails is tried
+ * again, since the gateway may restart during it. Then the command line
  * (`help`): send, send-to, burst, stat, fault, and auto, G-CAN ④'s
  * measured run: quiet, it waits for GO in the start word (MB_GO), sends
  * `n` frames under its echo ID one at a time, each after the last one came
@@ -49,6 +50,8 @@
 
 #define VM              SLOT
 #define POLL_MS         5u
+/* How often the self-test is tried. */
+#define SELFTEST_TRIES  3u
 /* For `fault`: a channel number this VM does not have, and where the
  * deployment puts the queues (rustvisor board-commands `queue`), which no
  * Guest maps. */
@@ -203,7 +206,7 @@ static void prvRxTask( void * pvParameters )
     ( void ) pvParameters;
 
     vCangwAttach( &xCangwRx[ CH_GATEWAY ], CH_GATEWAY, prvChannelInterrupt );
-    MAILBOX[ MB_PROGRESS ] = PROGRESS_OPEN;
+    vCangwProgress( PROGRESS_OPEN );
 
     for( ; ; )
     {
@@ -250,46 +253,70 @@ static int32_t prvSendWhenUp( uint32_t ulId )
     return lStatus;
 }
 
-static void prvSelfTest( void )
+/* One try. Returns 0, or what failed. */
+static uint32_t ulSelfTestOnce( void )
 {
+    MAILBOX[ MB_SL_SELFTEST ] = 0;
+
     /* 1. A frame under its echo ID comes back. */
     ulWaiting = WAIT_ECHO;
     ( void ) ulTaskNotifyTake( pdTRUE, 0 );
 
     if( prvSendWhenUp( ulCangwIdFor( VM, SLAVE_BIT( VM ) ) ) != 0 )
     {
-        MAILBOX[ MB_FAILURE ] = 0x5E000001u;
-        return;
+        return 0x5E000001u;
     }
 
     if( ulTaskNotifyTake( pdTRUE, SELFTEST_TICKS ) == 0u )
     {
-        MAILBOX[ MB_FAILURE ] = 0x5E000002u;
-        return;
+        return 0x5E000002u;
     }
 
     MAILBOX[ MB_SL_SELFTEST ] |= 1u;
 
     /* 2. The next VM's echo ID is refused, never put on the bus. */
     ulWaiting = WAIT_REJECT;
+    ( void ) ulTaskNotifyTake( pdTRUE, 0 );
 
     static const uint8_t ucNone = 0;
     const uint32_t ulOther = VM % 3u + 1u;
 
     if( prvSend( ulCangwIdFor( ulOther, SLAVE_BIT( ulOther ) ), &ucNone, 0, 0 ) != 0 )
     {
-        MAILBOX[ MB_FAILURE ] = 0x5E000003u;
-        return;
+        return 0x5E000003u;
     }
 
     if( ulTaskNotifyTake( pdTRUE, SELFTEST_TICKS ) == 0u )
     {
-        MAILBOX[ MB_FAILURE ] = 0x5E000004u;
-        return;
+        return 0x5E000004u;
     }
 
     MAILBOX[ MB_SL_SELFTEST ] |= 2u;
-    MAILBOX[ MB_PROGRESS ] = PROGRESS_SELFTEST;
+    return 0;
+}
+
+static void prvSelfTest( void )
+{
+    uint32_t ulFailure = 0;
+
+    for( uint32_t n = 0; n < SELFTEST_TRIES; n++ )
+    {
+        ulFailure = ulSelfTestOnce();
+        ulWaiting = 0;
+
+        if( ulFailure == 0u )
+        {
+            break;
+        }
+    }
+
+    if( ulFailure != 0u )
+    {
+        MAILBOX[ MB_FAILURE ] = ulFailure;
+        return;
+    }
+
+    vCangwProgress( PROGRESS_SELFTEST );
     __asm volatile ( "dsb" ::: "memory" );
     MAILBOX[ MB_MAGIC ] = MAGIC | SLOT;
 }
@@ -446,11 +473,14 @@ static void prvStat( void )
         vLineDec( &xLine, POLL_MS );
     }
 
+    vLineStr( &xLine, " gw_restarts=" );
+    vLineDec( &xLine, ulCangwPeerRestarts( CH_GATEWAY ) );
     vLineStr( &xLine, " ticks=" );
     vLineDec( &xLine, xTaskGetTickCount() );
     vCliSend( &xLine );
 }
 
+/* `fault`: every kind but bad-ch ends this run, and the VM restarts. */
 static void prvFault( const char * pcKind )
 {
     Line_t xLine = { .n = 0 };
@@ -460,18 +490,17 @@ static void prvFault( const char * pcKind )
     if( strcmp( pcKind, "can-mmio" ) == 0 )
     {
         vLineStr( &xLine, "reading M_CAN_1 0x70204000 without grant..." );
-        vCliSend( &xLine );
-        vTaskDelay( pdMS_TO_TICKS( 20 ) );  /* let the line reach the debugger */
-        ( void ) *( volatile uint32_t * ) 0x70204000u;
-        vCliSay( "error: the read returned (no stage-2 fault)" );
+        vCliFaultRead( &xLine, 0x70204000u );
     }
     else if( strcmp( pcKind, "queue" ) == 0 )
     {
         vLineStr( &xLine, "reading the queues at 0x64000000, which only the hypervisor maps..." );
-        vCliSend( &xLine );
-        vTaskDelay( pdMS_TO_TICKS( 20 ) );
-        ( void ) *( volatile uint32_t * ) QUEUE_ADDRESS;
-        vCliSay( "error: the read returned (no stage-2 fault)" );
+        vCliFaultRead( &xLine, QUEUE_ADDRESS );
+    }
+    else if( strcmp( pcKind, "undef" ) == 0 )
+    {
+        vLineStr( &xLine, "executing an undefined instruction..." );
+        vCliFaultUndefined( &xLine );
     }
     else if( strcmp( pcKind, "bad-ch" ) == 0 )
     {
@@ -493,7 +522,7 @@ static void prvFault( const char * pcKind )
     }
     else
     {
-        vCliSay( "usage: fault <can-mmio|queue|bad-ch>" );
+        vCliSay( "usage: fault <can-mmio|queue|undef|bad-ch>" );
     }
 }
 
@@ -584,7 +613,7 @@ static void prvCommand( uint32_t argc, char * argv[] )
     if( strcmp( argv[ 0 ], "help" ) == 0 )
     {
         vCliSay( "slave " CORE ": help | send <id> <hex> | send-to <1|2|3|all|self> <hex> | "
-                 "burst <id> <count> [gap_ms] | stat [clear] | fault <can-mmio|queue|bad-ch> | auto <n>" );
+                 "burst <id> <count> [gap_ms] | stat [clear] | fault <can-mmio|queue|undef|bad-ch> | auto <n>" );
     }
     else if( ( strcmp( argv[ 0 ], "send" ) == 0 ) && ( argc == 3u ) && ( xCliNumber( argv[ 1 ], &ulId ) == 0 ) )
     {

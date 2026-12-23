@@ -45,19 +45,21 @@ extern CangwRx_t xCangwRx[ CHANNELS ];
 
 /* Attaches `pxRx`'s ring to channel `ulChannel` and sets `pxHandler` for the
  * interrupt that announces its messages, if the deployment gives one; several
- * channels may share it. Stops the Guest if either fails. From the task that
+ * channels may share it. Ends the run if either fails. From the task that
  * calls xCangwReceive. */
 void vCangwAttach( CangwRx_t * pxRx, uint32_t ulChannel, RvIrqHandler_t pxHandler );
 
 /* Sends the frame, its first 8 + len bytes, on channel `ulChannel`. Never
- * waits. Returns 0, or guest-capi's RV_CHANNEL_* error with nothing sent.
+ * waits; if the receiver restarted since the last send, tries its new run once.
+ * Returns 0, or guest-capi's RV_CHANNEL_* error with nothing sent.
  * `pulNotTold` is counted up if the receiver has not been told yet: it is told
  * of a later message, or by the hypervisor's own look, at most 10 ms later. */
 int32_t lCangwSend( uint32_t ulChannel, const struct canfd_frame * pxFrame, volatile uint32_t * pulNotTold );
 
 /* Takes the next message into `pxFrame` and its length into `pulLength`.
- * Returns 1, or 0 if there is none. Stops the Guest on an error that would
- * stay (the ring is damaged). */
+ * Returns 1, or 0 if there is none. Counts a restart of the sender in
+ * MB_PROGRESS. Ends the run on an error that would stay (the ring is
+ * damaged). */
 int xCangwReceive( CangwRx_t * pxRx, struct canfd_frame * pxFrame, uint32_t * pulLength );
 
 #endif /* CHANNEL_H */

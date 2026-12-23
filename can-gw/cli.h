@@ -49,12 +49,19 @@ typedef void ( * CliHandler_t )( uint32_t argc, char * argv[] );
 /* Called before the scheduler can run any event producer. */
 void vCliCreateQueue( void );
 
-/* Opens the link (rv_fdx_init); stops the Guest if that fails. */
+/* Opens the link (rv_fdx_init); ends the run if that fails. */
 void vCliOpen( void );
 
 /* Takes every command waiting on the link and calls `handler` for each,
  * split at spaces. Returns the number taken. */
 uint32_t ulCliPoll( CliHandler_t pxHandler );
+
+/* `fault`'s ends, after `pxLine` said what comes: a read of `ulAddress`, which
+ * the hypervisor refuses, and an undefined instruction, which this Guest takes
+ * itself and ends in rv_stop. Each ends the run, so neither returns unless the
+ * hypervisor let the read through. */
+void vCliFaultRead( Line_t * pxLine, uint32_t ulAddress );
+void vCliFaultUndefined( Line_t * pxLine );
 
 /* Parses a number, 0x-prefixed hex or decimal; returns 0 on success. */
 int xCliNumber( const char * pcText, uint32_t * pulValue );

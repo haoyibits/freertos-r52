@@ -223,9 +223,10 @@ symbol `RUSTVISOR_FDX`. `RUSTVISOR_SDK` names the rustvisor-sdk checkout
 (next to this one by default); the Makefile builds the archive there with
 `cargo xcapi --release --features fdx`. Type `help` to a Guest for its
 commands: the Slaves take `send`, `send-to`, `burst`, `stat` and `fault`
-(`can-mmio` and `queue`, a read of the queues' memory, make EL2 stop that
-VM; `bad-ch` sends on a channel the VM does not have and gets `DENIED`),
-the gateway `stat`, `sub` and `send <can> <id> <hex>`, a debugging aid
+(`can-mmio` and `queue`, a read of the queues' memory, are refused by EL2,
+and `undef` is an exception the Guest takes itself: each ends the run and
+the VM restarts; `bad-ch` sends on a channel the VM does not have and gets
+`DENIED`), the gateway `stat`, `sub`, `fault <queue|undef>` and `send <can> <id> <hex>`, a debugging aid
 that queues one frame from the gateway itself on the controller named
 (`can2` or `can3` with `CAN_BUS=wire`, `can1` in loopback; not in the
 DMA build): exactly the bytes given, zero-padded to a CAN FD length, FD
@@ -240,8 +241,19 @@ back, keeps its own echo times in words 11-14, and writes DONE
 `n` compact auto echoes received while GO is active. Each Guest exports `MAILBOX`, the first 64
 bytes of its RAM window; `cangw.h` lists its words.
 
-At start each Slave tests itself once: a frame routed back to itself must
-come back, and one under another VM's identifier must be refused.
+At start each Slave tests itself: a frame routed back to itself must
+come back, and one under another VM's identifier must be refused. It tries
+up to three times, since the gateway may restart meanwhile.
+
+The deployment restarts each of the four VMs on its own, up to three times
+since reset; then a VM stops for good. The hypervisor sees only a fault, so
+these Guests replace `rv_stop` (`cangw.c`): a failed assertion or an
+exception the port does not handle ends in a refused read, which restarts
+the VM instead of leaving it waiting. The others run on. They set nothing up
+again: a frame to a VM that is restarting is dropped, the next one after it
+is back goes through, and `stat` shows the restarts seen of each peer
+(`cangw.h`). The SDK's board cases `restart-can-gw`, `-dma`, `-cache` and
+`-wire` restart every VM this way (board-verified 2026-12-23).
 
 Status: with the channels the hypervisor carries, board-verified 2026-12-22
 with the SDK's board cases `guest-can-gw`, `-dma`, `-cache` and `-wire`: every

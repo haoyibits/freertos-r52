@@ -54,6 +54,14 @@ int32_t lCangwSend( uint32_t ulChannel, const struct canfd_frame * pxFrame, vola
 {
     int32_t lStatus = rv_channel_send( ulChannel, ( const uint8_t * ) pxFrame, FRAME_HEADER + pxFrame->len );
 
+    /* The receiver restarted: said once, with nothing sent. A frame stands
+     * for itself, so it is as good for the new run. Tried again only once: a
+     * receiver that attaches over and over must not hold the sender. */
+    if( lStatus == RV_CHANNEL_PEER_RESTARTED )
+    {
+        lStatus = rv_channel_send( ulChannel, ( const uint8_t * ) pxFrame, FRAME_HEADER + pxFrame->len );
+    }
+
     if( lStatus == RV_CHANNEL_NOT_TOLD )
     {
         /* Two tasks of the gateway send. */
@@ -71,12 +79,13 @@ int xCangwReceive( CangwRx_t * pxRx, struct canfd_frame * pxFrame, uint32_t * pu
     int32_t lStatus;
 
     /* The sender restarted: reported once, and the next message is its new
-     * run's. No VM of this deployment restarts, and nothing here is owed to
-     * an earlier run. */
-    do
+     * run's. Nothing here is owed to an earlier run: a request that was taken
+     * has been answered or is on the bus. */
+    while( ( lStatus = rv_channel_recv( &pxRx->xChannel, ( uint8_t * ) pxFrame, sizeof( *pxFrame ),
+                                        pulLength, NULL ) ) == RV_CHANNEL_PEER_RESTARTED )
     {
-        lStatus = rv_channel_recv( &pxRx->xChannel, ( uint8_t * ) pxFrame, sizeof( *pxFrame ), pulLength, NULL );
-    } while( lStatus == RV_CHANNEL_PEER_RESTARTED );
+        vCangwPeerRestarted( pxRx->ulChannel );
+    }
 
     if( lStatus == RV_CHANNEL_OK )
     {

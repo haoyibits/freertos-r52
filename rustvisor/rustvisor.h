@@ -63,7 +63,9 @@ static inline RvHvcResult_t xRvHvc( uint32_t ulFunction, uint32_t ulA1, uint32_t
 /* abi/SPEC.md "Function numbers": ABI_VERSION, module 0, function 0. */
 #define RV_FN_ABI_VERSION    0x00000000u
 
-/* Stops the Guest where a debugger sees it, interrupts masked (start.S). */
+/* Stops the Guest where a debugger sees it, interrupts masked (start.S). A
+ * weak symbol, so a Guest may define its own: every EL1 exception the port does
+ * not handle ends in it, in the exception's mode and in A32 state. */
 void rv_stop( void ) __attribute__( ( noreturn ) );
 
 #endif /* RUSTVISOR_H */

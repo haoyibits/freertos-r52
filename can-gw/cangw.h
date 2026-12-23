@@ -17,6 +17,23 @@
  * queue_table.rs); the hypervisor says so when the ring is attached (channel.h).
  *
  * "VMn" is the plan's name, not the hardware VMID (VMn is VmId n + 1).
+ *
+ * The deployment restarts each VM on its own, up to three times since reset:
+ * when its Guest faults, the hypervisor clears its RAM, resets its devices
+ * and enters it again, while the other three run on. A Guest that finds
+ * something wrong itself faults on purpose (rv_stop, cangw.c), so that too
+ * is a restart. What the others see:
+ *
+ *   while a VM restarts   sending to it gives RV_CHANNEL_NOT_CONNECTED; the
+ *                         gateway counts the frame as dropped
+ *   once it is back       the next send goes through (lCangwSend), and the
+ *                         next message from it is counted as a restart
+ *                         (MB_PROGRESS)
+ *
+ * Nothing has to be set up again between them: the gateway keeps no state
+ * about a Slave, and its tables are constants. Frames under way when a VM
+ * restarts are lost, as on a CAN bus whose node resets; one that a Slave's
+ * last run put on the bus may still come to its next run.
  */
 #ifndef CANGW_H
 #define CANGW_H
@@ -113,9 +130,15 @@ extern volatile uint32_t MAILBOX[ 16 ];
 
 /* Words common to all four. */
 #define MB_MAGIC        0       /* MAGIC | slot once the Guest is up */
-#define MB_PROGRESS     1
+#define MB_PROGRESS     1       /* bits [7:0]: PROGRESS_*; byte n, 1 to 3: the
+                                 * restarts seen, in this run, of the VM at
+                                 * the other end of channel n - 1 */
 #define MB_VERSION_R0   2       /* ABI_VERSION's status */
-#define MB_FAILURE      3       /* 0, or what stopped it (cangw.c) */
+#define MB_FAILURE      3       /* 0, what this run ended with (cangw.c), or a
+                                 * Slave's failed self-test, after which it
+                                 * runs on. A restart clears it, so what ended
+                                 * a run is seen only once the VM stopped for
+                                 * good */
 #define MB_GO           15      /* `auto`'s start word: GO_WORD, then DONE_WORD */
 
 /* The start word's values (docs/archive/can_gateway_plan.md §6.2, as rustvisor's tests/commands
@@ -169,8 +192,15 @@ extern volatile uint32_t MAILBOX[ 16 ];
 
 /* ---- shared helpers (cangw.c) ------------------------------------------ */
 
-/* Records `code` as the failure and stops the Guest (rv_stop). */
+/* Records `code` as the failure and ends this run (rv_stop): the VM restarts,
+ * or stops for good after its last restart. */
 void vCangwFail( uint32_t ulCode ) __attribute__( ( noreturn ) );
+
+/* Records in MB_PROGRESS the step reached, and one more restart of the VM at the
+ * other end of channel `ulChannel`; and reads that count. From tasks. */
+void vCangwProgress( uint32_t ulStep );
+void vCangwPeerRestarted( uint32_t ulChannel );
+uint32_t ulCangwPeerRestarts( uint32_t ulChannel );
 
 /* CNTVCT and CNTFRQ. */
 uint64_t ullCangwNow( void );
