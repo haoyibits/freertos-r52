@@ -31,6 +31,16 @@
  *         for hook n (1 stack overflow, 2 malloc failed); 0xCA000000 | n
  *         for CAN step n (CAN_FAIL_*), with the driver's result in bits
  *         [15:8] where there is one
+ *   0x3C  built RESTART=1: CLEAN once the run found the whole mailbox 0,
+ *         else DIRTY
+ *
+ * Built RESTART=1 (CAN_RESTART), for rustvisor's `restart-can` deployment,
+ * whose VM restarts after a fault (rustvisor docs/24-guest-lifecycle-plan.md,
+ * roadmap L ③): each run first checks that the hypervisor cleared its
+ * mailbox, and stops forever if not; once both rounds passed and the magic
+ * is written, it reads the hypervisor's RAM, a fault that restarts the VM.
+ * The hypervisor reset M_CAN_1 and cleared its RAM quarter in between, so
+ * each run starts the controller from its reset state.
  */
 #include <stdint.h>
 #include <string.h>
@@ -52,8 +62,16 @@
 enum
 {
     MB_MAGIC, MB_PROGRESS, MB_VERSION_R0, MB_CREL, MB_POLLED, MB_IRQ_FRAMES,
-    MB_IRQS, MB_ECR, MB_PSR, MB_FAILURE
+    MB_IRQS, MB_ECR, MB_PSR, MB_FAILURE, MB_RESTART = 15
 };
+
+#ifdef CAN_RESTART
+#define CLEAN           0xC1EA0001u
+#define DIRTY           0xD1D1D1D1u
+/* EL2's RAM: no window of this Guest reaches it, so a read is a stage-2
+ * fault, which the hypervisor answers with a restart. */
+#define HYPERVISOR_RAM  ( ( volatile uint32_t * ) 0x60000000u )
+#endif
 
 enum
 {
@@ -234,6 +252,11 @@ static void prvCanTask( void * pvParameters )
     MAILBOX[ MB_MAGIC ] = MAGIC;
     MAILBOX[ MB_PROGRESS ] = 5;
 
+#ifdef CAN_RESTART
+    __asm volatile ( "dsb" ::: "memory" );
+    ( void ) *HYPERVISOR_RAM;
+#endif
+
     for( ; ; )
     {
         vTaskDelay( portMAX_DELAY );
@@ -242,6 +265,23 @@ static void prvCanTask( void * pvParameters )
 
 int main( void )
 {
+#ifdef CAN_RESTART
+    /* Before this run writes any of it. */
+    uint32_t ulWritten = 0;
+
+    for( uint32_t n = 0; n < 16u; n++ )
+    {
+        ulWritten |= MAILBOX[ n ];
+    }
+
+    MAILBOX[ MB_RESTART ] = ( ulWritten == 0u ) ? CLEAN : DIRTY;
+
+    if( ulWritten != 0u )
+    {
+        rv_stop();
+    }
+#endif
+
     MAILBOX[ MB_PROGRESS ] = 1;
 
     RvHvcResult_t xVersion = xRvHvc( RV_FN_ABI_VERSION, 0, 0, 0 );

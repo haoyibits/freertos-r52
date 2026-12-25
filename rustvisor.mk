@@ -8,8 +8,12 @@
 #
 # and includes this file; `CACHE=on` builds it with the EL1 MPU and both
 # caches on (start.S RV_GUEST_CACHE), `CACHE=off`, the default, with them
-# off. The Guest's directory holds FreeRTOSConfig.h and
-# memory.ld (its NVM and RAM windows); everything else comes from here: the
+# off. `IMAGE=n` links it n MiB into its NVM window, into $(BUILD)/image<n>,
+# for a hypervisor that has several Guests' images there and chooses one when
+# it boots (rustvisor's board tests); `IMAGE=0`, the default, at its start.
+# The Guest's directory holds FreeRTOSConfig.h and
+# memory.ld (its NVM and RAM windows, the first moved by IMAGE_OFFSET);
+# everything else comes from here: the
 # kernel (the kernel/ submodule), the Cortex-R52 port, start.S, the
 # dispatch and tick, and the linker script.
 
@@ -31,9 +35,16 @@ CC       := arm-none-eabi-gcc
 endif
 BUILD    ?= build
 CACHE    ?= off
+IMAGE    ?= 0
 
 ifeq ($(filter $(CACHE),on off),)
 $(error CACHE must be on or off)
+endif
+ifeq ($(filter $(IMAGE),0 1 2),)
+$(error IMAGE must be 0, 1 or 2)
+endif
+ifneq ($(IMAGE),0)
+BUILD    := $(BUILD)/image$(IMAGE)
 endif
 
 # Cortex-R52, A32 for the port's assembly, T32 for C. The SR6P6 R52 FPU is
@@ -47,7 +58,9 @@ ASFLAGS  += $(ARCH) -marm -g
 ifeq ($(CACHE),on)
 ASFLAGS  += -DRV_GUEST_CACHE
 endif
-LDFLAGS  += $(ARCH) -nostartfiles -L. -L$(RVF)/rustvisor -T sections.ld \
+# IMAGE_OFFSET before the script that reads it.
+LDFLAGS  += $(ARCH) -nostartfiles -L. -L$(RVF)/rustvisor \
+            -Wl,--defsym=IMAGE_OFFSET=$(IMAGE)*0x100000 -T sections.ld \
             -Wl,--gc-sections -Wl,--build-id=none
 LDLIBS   += -lc -lgcc
 

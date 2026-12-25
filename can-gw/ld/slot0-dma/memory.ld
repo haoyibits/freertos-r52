@@ -4,7 +4,7 @@
  * sr6p6-boot deployment.rs CAN_DMA_BUF): the NoC firewall admits eDMA_0 to
  * them and to no other RAM, so nothing the linker places may lie there. */
 MEMORY {
-    nvm (rx) : ORIGIN = 0x28010000, LENGTH = 0x3B0000
+    nvm (rx) : ORIGIN = 0x28010000 + IMAGE_OFFSET, LENGTH = 0x3B0000 - IMAGE_OFFSET
     ram (rw) : ORIGIN = 0x60010000 + 0x40, LENGTH = 0x30000 - 64 - 0x1000
 }
 
