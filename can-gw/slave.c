@@ -210,7 +210,8 @@ static void prvRxTask( void * pvParameters )
 
     for( ; ; )
     {
-        struct canfd_frame xFrame;
+        /* rv_channel_recv asks for an initialised buffer. */
+        struct canfd_frame xFrame = { .can_id = 0 };
         uint32_t ulLength;
 
         if( xCangwRx[ CH_GATEWAY ].ulIrq != 0u )
