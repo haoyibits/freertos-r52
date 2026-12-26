@@ -191,7 +191,7 @@ crossed the wire, M_CAN_2 counted no error, and its transmitter delay
 compensation measured about 100 ns through the transceivers (TDCV 20 with
 TDCO 16).
 Each Slave has one channel to the gateway, which the hypervisor carries
-(rustvisor `docs/27-el2-ipc-queue.md`, HVC ABI 0.4): it copies each message
+(rustvisor `docs/19-el2-ipc-queue.md`, HVC ABI 0.4): it copies each message
 into a ring in the receiver's own RAM, and no Guest maps the queue. The
 Guests know their channels' numbers (`cangw.h`: a Slave's is 0, the gateway's
 with Slave n is n - 1) and the size of a ring (`channel.h`), and no address
@@ -259,7 +259,7 @@ Status: with the channels the hypervisor carries, board-verified 2026-12-22
 with the SDK's board cases `guest-can-gw`, `-dma`, `-cache` and `-wire`: every
 self-test passed, no message was dropped, Slaves 1 and 2 were told by
 interrupt and Slave 3 polled. `auto` was run under trace on 2026-12-23
-(rustvisor docs/27-el2-ipc-queue.md §10); the other FDX commands, `fault`
+(rustvisor docs/19-el2-ipc-queue.md §10); the other FDX commands, `fault`
 among them, have not been run by hand since. Before that the Guests used shared memory instead
 (`rv_ipc_*`, `rv_notify`, up to commit c1c0ce1), and what follows was measured
 with that: board-verified 2026-12-02 with the SDK's board case `guest-can-gw`

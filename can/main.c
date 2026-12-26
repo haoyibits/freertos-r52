@@ -35,7 +35,7 @@
  *         else DIRTY
  *
  * Built RESTART=1 (CAN_RESTART), for rustvisor's `restart-can` deployment,
- * whose VM restarts after a fault (rustvisor docs/24-guest-lifecycle-plan.md,
+ * whose VM restarts after a fault (rustvisor docs/archive/guest_lifecycle_plan.md,
  * roadmap L ③): each run first checks that the hypervisor cleared its
  * mailbox, and stops forever if not; once both rounds passed and the magic
  * is written, it reads the hypervisor's RAM, a fault that restarts the VM.
